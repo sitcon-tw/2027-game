@@ -53,6 +53,18 @@ const nonBadgeUids = new Set([
 
 type Player = [id: string, core: GameEngine];
 
+const tagUriPrefix = 'https://2027-game.sitcon.party/tag/';
+
+function tagUidField(a: JsonObject): string {
+  const raw = stringField(a, 'uid', 100);
+  if (!raw.startsWith(tagUriPrefix)) return GameEngine.normalizeUid(raw);
+  const uid = raw.slice(tagUriPrefix.length);
+  if (uid.length !== 14 || /[^0-9A-F]/.test(uid)) {
+    throw new GameArgumentError(new GameMessage('invalidUid'));
+  }
+  return uid;
+}
+
 export class GameApi {
   #store: Store;
   #clock: () => Date;
@@ -247,7 +259,7 @@ export class GameApi {
         if (mode !== ScannerMode.user && mode !== ScannerMode.staff && mode !== ScannerMode.booth) {
           throw new GameArgumentError(new GameMessage('invalidScannerMode'));
         }
-        return scanToWire(await this.#scan(actor, core, stringField(a, 'uid', 100), stringField(a, 'scanId', 160), mode));
+        return scanToWire(await this.#scan(actor, core, tagUidField(a), stringField(a, 'scanId', 160), mode));
       }
       case 'requestFriend': {
         const peer = stringField(a, 'playerId', 100);
@@ -308,7 +320,7 @@ export class GameApi {
         return (await core.redeemHint()).toJson();
       case 'bindStation': {
         if (core.role !== AccountRole.staff) throw new GameStateError(new GameMessage('staffRequired'));
-        const uid = GameEngine.normalizeUid(stringField(a, 'uid', 100));
+        const uid = tagUidField(a);
         const data = this.#store.data;
         if (Object.values(data.players).some(p => p.badge === uid)) throw new GameStateError(new GameMessage('uidReserved'));
         const stationId = stringField(a, 'stationId', 48);
@@ -331,8 +343,7 @@ export class GameApi {
     for (const player of this.#players.values()) player.useGlobalBindings(data.bindings, { conflicts });
   }
 
-  async #scan(actorId: string, actor: GameEngine, uid: string, scanId: string, mode: ScannerMode): Promise<ScanResult> {
-    const normalized = GameEngine.normalizeUid(uid);
+  async #scan(actorId: string, actor: GameEngine, normalized: string, scanId: string, mode: ScannerMode): Promise<ScanResult> {
     const prior = actor.replayScan(normalized, scanId, mode);
     if (prior != null) return prior;
     const playerScan = mode === ScannerMode.user;
@@ -391,7 +402,7 @@ export class GameApi {
   }
 
   #availableBadgeUid(id: string, a: JsonObject): string {
-    const uid = GameEngine.normalizeUid(stringField(a, 'uid', 100));
+    const uid = tagUidField(a);
     const { players, bindings, bindingConflicts } = this.#store.data;
     if (Object.hasOwn(bindings, uid) || bindingConflicts.includes(uid)) throw new GameStateError(new GameMessage('notBadge'));
     if (Object.entries(players).some(([playerId, player]) => playerId !== id && player.badge === uid)) {
@@ -405,14 +416,14 @@ export class GameApi {
     switch (action) {
       case 'unbindBadge': {
         const [, player] = await this.#target(a);
-        const uid = GameEngine.normalizeUid(stringField(a, 'uid', 100));
+        const uid = tagUidField(a);
         if (player.badgeUid !== uid) throw new GameStateError(new GameMessage('badgeBindingChanged'));
         await player.removeBadge();
         break;
       }
       case 'unbindTag': {
         const target = stringField(a, 'target', 48);
-        const uid = GameEngine.normalizeUid(stringField(a, 'uid', 100));
+        const uid = tagUidField(a);
         if (data.bindings[uid] !== target || data.bindingConflicts.includes(uid)) {
           throw new GameStateError(new GameMessage('tagBindingChanged'));
         }
@@ -501,7 +512,7 @@ export class GameApi {
             throw new GameArgumentError(new GameMessage('stationNotFound'));
           }
         }
-        const uid = GameEngine.normalizeUid(stringField(a, 'uid', 100));
+        const uid = tagUidField(a);
         if (uid === GameEngine.selfUid || demoBadgeUids.has(uid) || nonBadgeUids.has(uid) ||
             data.bindingConflicts.includes(uid) || Object.hasOwn(data.bindings, uid) ||
             Object.values(data.players).some(player => player.badge === uid)) {

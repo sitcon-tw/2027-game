@@ -4,6 +4,8 @@ import { once } from 'node:events';
 import test from 'node:test';
 import { createGameWorker } from './worker.ts';
 
+const tagUri = uid => `https://2027-game.sitcon.party/tag/${uid}`;
+
 async function fixture(t, { remoteStationFixtures = false } = {}) {
   let document = JSON.stringify({ version: 1, players: {}, audit: [], phase: 'before', parameters: {}, stations: {} });
   let failWrite = false;
@@ -117,24 +119,34 @@ test('an admin binding resolves a custom station immediately for an existing pla
     assert.equal((await bind(uid)).payload.error.message.code, 'uidReserved');
   }
   const uid = '04A70000000002';
-  const admin = api.success(await bind('04:a7:00:00:00:00:02'));
+  const url = tagUri(uid);
+  const admin = api.success(await bind(url));
   assert.deepEqual(admin.stations.find(s => s.id === station.stationId).boundUids, [uid]);
   assert.equal((await api.state(player)).stationFixtureUids[station.stationId], uid);
-  assert.equal((await bind(uid)).payload.error.message.code, 'uidReserved');
-  const scan = async scanId => api.success(await api.action(player, 'scan', { uid, scanId }));
+  assert.equal(JSON.parse(api.document).bindings[uid], station.stationId);
+  assert.equal((await bind('04:a7:00:00:00:00:02')).payload.error.message.code, 'uidReserved');
+  const other = await api.enroll();
+  assert.equal((await api.action(other, 'bindBadge', { uid: url })).payload.error.message.code, 'notBadge');
+  const scan = async (scanId, tag = uid) => api.success(await api.action(player, 'scan', { uid: tag, scanId }));
   assert.equal((await scan('closed')).result.message.code, 'stationClosed');
   api.success(await api.admin('station', { ...station, open: true }));
   const before = await api.state(player);
-  const after = await scan('open');
+  const after = await scan('open', url);
   assert.equal(after.result.message.code, 'stationPacks');
   assert.equal(after.state.packs, before.packs + 2);
+  const replay = await scan('open', '04:a7:00:00:00:00:02');
+  assert.deepEqual(replay.result, after.result);
+  assert.equal(replay.state.packs, after.state.packs);
   assert.equal((await scan('again')).result.message.code, 'stationLimit');
   assert.equal((await api.admin('unbindTag', { uid, target: 'station-2' })).payload.error.message.code, 'tagBindingChanged');
-  const removed = api.success(await api.admin('unbindTag', { uid, target: station.stationId }));
+  const removed = api.success(await api.admin('unbindTag', { uid: url, target: station.stationId }));
   assert.deepEqual(removed.stations.find(s => s.id === station.stationId).boundUids, []);
   assert.equal(Object.hasOwn((await api.state(player)).stationFixtureUids, station.stationId), false);
   assert.equal((await scan('removed')).result.kind, 'unknown');
-  const unbadged = api.success(await api.admin('unbindBadge', { uid: badge, playerId: player.id }));
+  api.success(await api.action(other, 'bindBadge', { uid: url }));
+  assert.equal((await api.state(other)).badgeUid, uid);
+  assert.equal(JSON.parse(api.document).players[other.id].badge, uid);
+  const unbadged = api.success(await api.admin('unbindBadge', { uid: tagUri(badge), playerId: player.id }));
   assert.equal(unbadged.players.find(p => p.id === player.id).badgeUid, null);
   assert.equal((await api.state(player)).checkedIn, true);
   api.success(await bind(badge));
@@ -147,13 +159,13 @@ test('physical and fixture checkpoint tags share one reward and appear in admin 
   api.success(await api.action(player, 'bindBadge', { uid: '04A70000000001' }));
   api.success(await api.action(player, 'saveProfile', { tags: ['AI', 'Vim派', '夜貓族'], contact: '' }));
   const uid = '04A70000000003';
-  const admin = api.success(await api.admin('bindCheckpointTag', { checkpointNumber: 1, uid }));
+  const admin = api.success(await api.admin('bindCheckpointTag', { checkpointNumber: 1, uid: tagUri(uid) }));
   assert.equal(Object.hasOwn(await api.state(player), 'stationFixtureUids'), false);
   assert.deepEqual(admin.checkpoints[0].boundUids, [uid]);
   const conflict = await api.admin('bindStationTag', { stationId: 'station-1', uid });
   assert.equal(conflict.payload.error.message.code, 'uidReserved');
   const scan = async (tag, scanId) => api.success(await api.action(player, 'scan', { uid: tag, scanId }));
-  const first = await scan(uid, 'physical');
+  const first = await scan(tagUri(uid), 'physical');
   assert.equal(first.result.kind, 'checkpoint');
   assert.equal(first.result.message.code, 'checkpointFound');
   assert.equal(first.result.message.args.number, 1);
@@ -165,6 +177,24 @@ test('physical and fixture checkpoint tags share one reward and appear in admin 
   assert.deepEqual(removed.checkpoints[0].boundUids, []);
   assert.equal(removed.checkpoints[0].scans, 2);
   api.success(await api.admin('bindStationTag', { stationId: 'station-1', uid }));
+});
+
+test('noncanonical tag URLs fail as invalid IDs', async t => {
+  const api = await fixture(t);
+  const player = await api.enroll();
+  const url = tagUri('04A1B2C3D4E5F6');
+  for (const uid of [
+    url.replace('/tag/', '/badge/'), url.replace('/tag/', '/tag//'),
+    url.replace('/tag/', '/b?id='), `${url}/`,
+    url.replace('.party', '.party:443'), url.replace('.party', '.example'),
+    url.replace('https:', 'http:'), url.replace('04', '%30%34'),
+    url.toLowerCase(), `${url}?id=04A1B2C3D4E5F6&id=04A1B2C3D4E5F6`, `${url}?extra=1`,
+    `${url}#fragment`, `${url}\n`, ` ${url}`, url.slice(0, -1),
+  ]) {
+    const reply = await api.action(player, 'scan', { uid, scanId: 'invalid' });
+    assert.equal(reply.status, 422, JSON.stringify(uid));
+    assert.equal(reply.payload.error.message.code, 'invalidUid');
+  }
 });
 
 test('a failed commit restores both players and the room before a locked round is retried', async t => {
