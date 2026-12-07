@@ -11,7 +11,7 @@ import { PlayerSessions, canonicalSecret, credentialHash, issuedLoginToken } fro
 import { Multiplayer } from './multiplayer.ts';
 import type { MultiplayerWire } from './multiplayer.ts';
 import {
-  ApiError, args, booleanField, integerField, notFound, optionalString, requireEmptyBody, stringField, wrongMethod,
+  ApiError, args, booleanField, integerField, notFound, optionalString, requireEmptyBody, stringField, tagUidField, wrongMethod,
 } from './protocol.ts';
 import type { JsonObject } from './protocol.ts';
 import { PlayerStorage, Store } from './store.ts';
@@ -50,6 +50,8 @@ const auditedAdminArgs: Readonly<Record<string, readonly string[]>> = {
   photo: ['playerId'],
   boothComplete: ['playerId', 'boothId'],
   booth: ['boothId', 'name', 'url', 'hasTask'],
+  addBooth: ['boothId', 'name', 'url', 'hasTask'],
+  removeBooth: ['boothId'],
   bindBoothTag: ['boothId', 'uid'],
   role: ['playerId', 'role', 'boothId'],
   setStationBinder: ['playerId', 'enabled'],
@@ -75,17 +77,10 @@ const nonBadgeUids = new Set([
 type Player = [id: string, core: GameEngine];
 type ScanTelemetry = { attempt: ScanAttempt; activity: boolean; at: Date };
 
-const tagUriPrefix = 'https://2027-game.sitcon.party/tag/';
-
-function tagUidField(a: JsonObject): string {
-  const raw = a.uid;
-  if (typeof raw !== 'string' || raw.length > 100) throw new GameArgumentError(new GameMessage('invalidUid'));
-  if (!raw.startsWith(tagUriPrefix)) return GameEngine.normalizeUid(raw);
-  const uid = raw.slice(tagUriPrefix.length);
-  if (uid.length !== 14 || /[^0-9A-F]/.test(uid)) {
-    throw new GameArgumentError(new GameMessage('invalidUid'));
-  }
-  return uid;
+function boothIdField(a: JsonObject): string {
+  const id = stringField(a, 'boothId', 46);
+  if (!/^booth-[a-zA-Z0-9-]{1,40}$/.test(id)) throw new GameArgumentError(new GameMessage('invalidArgument'));
+  return id;
 }
 
 function reservedTag(uid: string): boolean {
@@ -852,12 +847,11 @@ export class GameApi {
         const expected = stringField(a, 'expectedUid', 14, true);
         if ((target.badgeUid ?? '') !== expected) throw new GameStateError(new GameMessage('badgeBindingChanged'));
         const uid = this.#availableBadgeUid(id, a);
+        if (uid === expected) return false;
         await target.replaceBadge(uid);
-        if (uid !== expected) {
-          const tags = this.#store.sessionMap('nfcTags');
-          if (expected && tags[expected] === 'active') this.#store.editSessionMap('nfcTags')[expected] = 'disabled';
-          this.#bumpTagBindings(expected || null, uid);
-        }
+        const tags = this.#store.sessionMap('nfcTags');
+        if (expected && tags[expected] === 'active') this.#store.editSessionMap('nfcTags')[expected] = 'disabled';
+        this.#bumpTagBindings(expected || null, uid);
         break;
       }
       case 'adjustInventory': {
@@ -926,16 +920,37 @@ export class GameApi {
         await core.simulatePhotoReward();
         break;
       }
+      case 'addBooth':
       case 'booth': {
-        const id = stringField(a, 'boothId', 46);
+        const id = boothIdField(a);
         const name = stringField(a, 'name', 120).trim();
         const url = a.url;
-        if (!/^booth-[a-zA-Z0-9-]{1,40}$/.test(id)) throw new GameArgumentError(new GameMessage('invalidArgument'));
+        if (action === 'addBooth' && (await this.#player('demo')).booths.some(booth => booth.id === id)) {
+          throw new ApiError(409, 'booth_exists', 'boothExists');
+        }
         if (typeof url !== 'string' || url.length > 2048 || !validBoothUrl(url)) {
           throw new GameArgumentError(new GameMessage('invalidBoothUrl'));
         }
         const booth: BoothConfig = { id, name, url, hasTask: booleanField(a, 'hasTask') };
         data.booths = { ...data.booths, [id]: booth };
+        this.#store.changed();
+        for (const core of this.#players.values()) core.useBoothConfigs(data.booths);
+        break;
+      }
+      case 'removeBooth': {
+        const id = boothIdField(a);
+        if (!(await this.#player('demo')).booths.some(booth => booth.id === id)) {
+          throw new ApiError(404, 'booth_not_found', 'boothNotFound');
+        }
+        for (const [playerId, player] of Object.entries(data.players)) {
+          if (player.role === AccountRole.booth && player.boothId === id) {
+            await (await this.#player(playerId)).configureRole(AccountRole.user);
+          }
+        }
+        for (const [uid, target] of Object.entries(data.bindings)) {
+          if (target === id) await this.#forgetTagBinding(uid);
+        }
+        data.booths = { ...data.booths, [id]: null };
         this.#store.changed();
         for (const core of this.#players.values()) core.useBoothConfigs(data.booths);
         break;
@@ -980,11 +995,10 @@ export class GameApi {
           }
           target = `checkpoint-${number}`;
         } else if (action === 'bindBoothTag') {
-          target = stringField(a, 'boothId', 46);
-          if (data.booths == null || !Object.hasOwn(data.booths, target)) {
-            throw new GameArgumentError(new GameMessage('boothNotFound'));
-          }
-          if (!validBoothUrl(data.booths[target].url)) throw new GameStateError(new GameMessage('invalidBoothUrl'));
+          target = boothIdField(a);
+          const booth = (await this.#player('demo')).booths.find(booth => booth.id === target);
+          if (booth == null) throw new GameArgumentError(new GameMessage('boothNotFound'));
+          if (!validBoothUrl(booth.url)) throw new GameStateError(new GameMessage('invalidBoothUrl'));
         } else {
           target = stringField(a, 'stationId', 48);
           if (!Object.hasOwn(data.stations, target)) {
@@ -1096,6 +1110,10 @@ export class GameApi {
     const players = (await this.#allPlayers()).filter(([id]) => Object.hasOwn(accounts, id));
     for (const [id] of players) if (accounts[id].status === 'active') await this.#multiplayer.advance(id);
     const demo = await this.#player('demo');
-    return { ...adminSnapshot(this.#store, players, demo, this.#clock), closeout: this.#store.data.closeout?.report ?? null };
+    const closeout = this.#store.data.closeout;
+    const finalRankings = closeout == null ? null : Object.fromEntries(Object.entries(closeout.rankings).map(
+      ([metric, entries]) => [metric, entries.map(({ player: { id, name }, value }) => ({ id, name, value }))],
+    ));
+    return { ...adminSnapshot(this.#store, players, demo, this.#clock), closeout: closeout?.report ?? null, finalRankings };
   }
 }

@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { useId, useRef, useState } from 'react';
 import { actionsPath } from './api.js';
 import { useDashboard, useDraft } from './dashboard.jsx';
-import { actionPayload, bindingLabel, count, inventoryNames, inventoryQuantity, nameOf, number, parameters, phaseNames, planetNames, registryStatusNames, roleNames, rosterRoleNames, taipeiDateTimeInput, time } from './game.js';
+import { actionPayload, bindingLabel, count, gameplayRanking, inventoryNames, inventoryQuantity, nameOf, number, parameters, phaseNames, planetNames, registryStatusNames, roleNames, rosterRoleNames, taipeiDateTimeInput, time } from './game.js';
 import { CloseoutReport, decimal, HeatInputs, HeatPanel, LiveInsights, percentage, TaipeiTime } from './organizer-reports.jsx';
 import { PlayerHistory } from './player-history.jsx';
 import { Card, ChoiceGroup, DataTable, Field, Icon, NumberField } from './ui.jsx';
@@ -231,43 +231,67 @@ function ParameterForm() {
   );
 }
 
-function BoothSettings() {
-  const { state, writable, announce } = useDashboard();
-  const [draft, setDraft] = useDraft('booth', { boothId: '', name: '', url: '', hasTask: false });
+const emptyBooth = { boothId: '', name: '', url: '', hasTask: false, editing: false };
+
+export function Booths() {
+  const { state, writable, announce, submit } = useDashboard();
+  const [draft, setDraft] = useDraft('booth', emptyBooth);
   const idInput = useRef(null);
+  const nameInput = useRef(null);
+  const addHeading = useRef(null);
   const booths = state?.booths ?? none;
+  const editing = draft.editing && booths.some(({ id }) => id === draft.boothId);
+  const title = editing ? '編輯攤位' : '新增攤位';
   const patch = (key, value) => setDraft({ ...draft, [key]: value });
   return (
-    <>
-      <Card title="攤位">
+    <div className="view">
+      <Card title="攤位清單" action={<button className="button tonal" type="button" disabled={!writable} onClick={() => {
+        setDraft(emptyBooth);
+        idInput.current?.focus();
+      }}>新增攤位</button>}>
         <DataTable caption="攤位設定、造訪與 NFC 綁定" empty={state ? '尚無攤位。' : unloaded}
           headings={['攤位', '識別碼', '網站', '任務', '造訪人數', '完成人數', 'NFC 標籤', '操作']}
           rows={booths.map(({ id, name, url, hasTask, visits, completions, boundUids }) => [
             id, name, id, <code>{url}</code>, hasTask ? '有任務' : '無任務', number(visits), hasTask ? number(completions) : '—',
             <BoundTags uids={boundUids} target={id} />,
-            <button className="button tonal compact" type="button" disabled={!writable} aria-label={`編輯攤位 ${id}`} onClick={() => {
-              setDraft({ boothId: id, name, url, hasTask });
-              idInput.current?.focus();
-              announce(`已載入 ${name}，尚未儲存。`);
-            }}>編輯</button>,
+            <div className="registry-actions">
+              <button className="button tonal compact" type="button" disabled={!writable} aria-label={`編輯攤位 ${id}`} onClick={() => {
+                setDraft({ boothId: id, name, url, hasTask, editing: true });
+                nameInput.current?.focus();
+                announce(`已載入 ${name}，尚未儲存。`);
+              }}>編輯</button>
+              <button className="button outlined compact" type="button" disabled={!writable} aria-label={`移除攤位 ${id}`}
+                onClick={() => submit({ action: 'removeBooth', args: { boothId: id } }, '移除攤位', {
+                  onResult: (next) => {
+                    if (!next) return;
+                    if (draft.boothId === id) setDraft(emptyBooth);
+                    addHeading.current?.focus();
+                  },
+                })}>移除</button>
+            </div>,
           ])} />
       </Card>
       <div className="two-columns">
-        <ActionForm title="建立或更新攤位" action="booth" submitLabel="儲存攤位">
-          <Field id="event-booth-id" label="攤位識別碼" help="booth- 開頭，後接 1–40 個英文字母、數字或連字號。相同識別碼更新原攤位。">
-            <input ref={idInput} id="event-booth-id" name="boothId" required maxLength={46} pattern={String.raw`booth-[a-zA-Z0-9\-]{1,40}`}
-              aria-describedby="event-booth-id-help" value={draft.boothId} onChange={(event) => patch('boothId', event.target.value)} {...identifierProps} />
-          </Field>
-          <Field id="event-booth-name" label="攤位名稱">
-            <input id="event-booth-name" name="name" required maxLength={120} value={draft.name} onChange={(event) => patch('name', event.target.value)} />
-          </Field>
-          <Field id="event-booth-url" label="攤位網站" help="請輸入完整 HTTP 或 HTTPS 網址，不得含帳號或密碼。">
-            <input id="event-booth-url" name="url" type="url" required maxLength={2048} aria-describedby="event-booth-url-help"
-              value={draft.url} onChange={(event) => patch('url', event.target.value)} />
-          </Field>
-          <div className="check-field"><input id="event-booth-task" name="hasTask" type="checkbox" checked={draft.hasTask}
-            onChange={(event) => patch('hasTask', event.target.checked)} /><label htmlFor="event-booth-task">此攤位有任務</label></div>
-        </ActionForm>
+        <div ref={addHeading} tabIndex={-1}>
+          <ActionForm id="booth-form" title={title} action={editing ? 'booth' : 'addBooth'} submitLabel={editing ? '儲存攤位' : '建立攤位'}
+            submitForm={(form, send) => send(actionPayload(editing ? 'booth' : 'addBooth', form), title, {
+              onResult: (next) => { if (next && !editing) setDraft(emptyBooth); },
+            })}>
+            <Field id="event-booth-id" label="攤位識別碼（必填）" help="booth- 開頭，後接 1–40 個英文字母、數字或連字號。重新建立相同識別碼會保留原有造訪與完成紀錄。">
+              <input ref={idInput} id="event-booth-id" name="boothId" required readOnly={editing} maxLength={46} pattern={String.raw`booth-[a-zA-Z0-9\-]{1,40}`}
+                aria-describedby="event-booth-id-help" value={draft.boothId} onChange={(event) => patch('boothId', event.target.value)} {...identifierProps} />
+            </Field>
+            <Field id="event-booth-name" label="攤位名稱（必填）">
+              <input ref={nameInput} id="event-booth-name" name="name" required maxLength={120} value={draft.name} onChange={(event) => patch('name', event.target.value)} />
+            </Field>
+            <Field id="event-booth-url" label="攤位網站（必填）" help="請輸入完整 HTTP 或 HTTPS 網址，不得含帳號或密碼。">
+              <input id="event-booth-url" name="url" type="url" required maxLength={2048} aria-describedby="event-booth-url-help"
+                value={draft.url} onChange={(event) => patch('url', event.target.value)} {...identifierProps} />
+            </Field>
+            <div className="check-field"><input id="event-booth-task" name="hasTask" type="checkbox" checked={draft.hasTask}
+              onChange={(event) => patch('hasTask', event.target.checked)} /><label htmlFor="event-booth-task">此攤位有任務</label></div>
+          </ActionForm>
+        </div>
         <ActionForm title="綁定攤位 NFC 標籤" action="bindBoothTag" submitLabel="綁定 NFC 標籤">
           <Field id="event-booth-tag-target" label="攤位">
             <select id="event-booth-tag-target" name="boothId" defaultValue="" required>
@@ -278,7 +302,7 @@ function BoothSettings() {
           <TagUidField id="event-booth-tag-uid" />
         </ActionForm>
       </div>
-    </>
+    </div>
   );
 }
 
@@ -413,7 +437,6 @@ export function Event() {
       <RewardDeliveryHistory />
       <EventControls />
       <ParameterForm />
-      <BoothSettings />
       <CloseoutReport closeout={state?.closeout} />
     </div>
   );
@@ -1011,6 +1034,45 @@ export function Checkpoints() {
         </div>
       </ActionForm>
     </div>
+  );
+}
+
+const gameplayMetrics = { points: '對戰積分', friends: '好友數', planets: '星球數', checkpoints: '打卡小石數', missions: '完成任務數' };
+
+export function Rankings() {
+  const { state } = useDashboard();
+  const [metric, setMetric] = useState('points');
+  const entries = gameplayRanking(state, metric);
+  const label = gameplayMetrics[metric];
+  const final = state?.finalRankings != null;
+  let rank = 0;
+  return (
+    <Card title={final ? '活動結算名次' : '即時遊戲名次'}>
+      <div className="view">
+        <ChoiceGroup name="rank-metric" label="排名項目" choices={gameplayMetrics} value={metric} onChange={setMetric} />
+        <p className="hint">{final ? '顯示活動結束當下的排名，與玩家 App 結算一致。' : '只列出已啟用且已報到的玩家。'}成績相同者並列。</p>
+        <DataTable caption={`${label}排行榜`} empty={state ? '尚無符合資格的玩家。' : unloaded}
+          headings={['玩家', '名次', label, '玩家 ID']}
+          rows={entries.map(({ id, name, value }, index) => {
+            if (entries[index - 1]?.value !== value) rank = index + 1;
+            return [id, name, number(rank), number(value), id];
+          })} />
+      </div>
+    </Card>
+  );
+}
+
+export function HallOfShame() {
+  const { state } = useDashboard();
+  return (
+    <Card title="會眾名牌補發排行榜">
+      <p className="hint">只統計會眾更換已綁定名牌的次數，首次綁定不計。同次數並列，不列入工作人員、講者或攤位人員。</p>
+      <DataTable caption="按名牌補發次數由多至少排序" empty={state ? '尚無會眾名牌補發紀錄。' : unloaded}
+        headings={['會眾', '名次', '補發次數', '玩家 ID']}
+        rows={(state?.badgeReissueRanking ?? none).map(({ playerId, name, rank, reissues }) => [
+          playerId, name, number(rank), number(reissues), playerId,
+        ])} />
+    </Card>
   );
 }
 

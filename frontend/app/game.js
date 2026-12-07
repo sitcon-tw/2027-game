@@ -56,6 +56,17 @@ export const number = (value) => numberFormat.format(count(value));
 export const nameOf = (names, value) => Object.hasOwn(names, value) ? names[value] : value ?? '—';
 export const bindingLabel = (binding) => binding ? `${nameOf(bindingNames, binding.kind)} ${binding.target}` : '未綁定';
 
+export function gameplayRanking(state, metric) {
+  if (state?.finalRankings) return state.finalRankings[metric] ?? [];
+  const entries = [];
+  for (const player of state?.players ?? []) {
+    if (player.accountStatus === 'active' && player.checkedIn) {
+      entries.push({ id: player.id, name: player.name, value: player[metric] });
+    }
+  }
+  return entries.sort((a, b) => b.value - a.value || a.id.localeCompare(b.id));
+}
+
 export function time(value) {
   if (!value) return '尚無紀錄';
   const date = new Date(value);
@@ -92,7 +103,7 @@ export function actionPayload(action, form) {
     args.shopOpen = form.elements.shopOpen.checked;
   }
   if (action === 'setStationBinder') args.enabled = form.elements.enabled.checked;
-  if (action === 'booth') args.hasTask = form.elements.hasTask.checked;
+  if (action === 'booth' || action === 'addBooth') args.hasTask = form.elements.hasTask.checked;
   if (action === 'adjustInventory') {
     args.delta = args.direction === 'revoke' ? -args.amount : args.amount;
     delete args.amount;
@@ -139,6 +150,15 @@ export function confirmationFor({ action, args }, state) {
       title: `確認移除${label}？`,
       detail: `${name ? `${name}（${id}）` : id}。${bindings ? `會解除 NFC 綁定：${bindings}。` : ''}不會收回已領取的獎勵。`,
       submit: `確認移除${label}`,
+    };
+  }
+  if (action === 'removeBooth') {
+    const booth = state?.booths?.find(({ id }) => id === args.boothId);
+    const id = args.boothId;
+    return {
+      title: '確認移除攤位？',
+      detail: `${booth ? `${booth.name}（${id}）` : id}。移除會解除所有 NFC 標籤綁定，指派人員將改回一般玩家。已記錄的造訪、完成進度與獎勵不會清除。`,
+      submit: '確認移除攤位',
     };
   }
   if ((action === 'setUserStatus' || action === 'setNfcStatus') && args.status !== 'active') {

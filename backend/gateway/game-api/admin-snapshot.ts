@@ -1,4 +1,4 @@
-import { boothToWire, stationToWire } from '../game/engine.ts';
+import { AccountRole, boothToWire, stationToWire } from '../game/engine.ts';
 import type { BoothWire, GameEngine, StationWire } from '../game/engine.ts';
 import { checkpointNumberForTarget } from '../game/fixtures.ts';
 import { addSeconds, isBefore, stamp } from '../game/time.ts';
@@ -6,6 +6,8 @@ import type { Heat } from './activity-metrics.ts';
 import { organizerMetrics, recordedAt } from './organizer-metrics.ts';
 import type { OrganizerInsights } from './organizer-metrics.ts';
 import type { Store } from './store.ts';
+import { defaultRoleLabels } from './player-admin.ts';
+import { tagUidField } from './protocol.ts';
 import { stationTotals } from './station-inventory.ts';
 
 export interface AdminReport {
@@ -35,6 +37,18 @@ function phaseStartedAt(store: Store, now: Date): Date | undefined {
   const legacy = store.data.audit.findLast(entry => entry.action === 'phase' &&
     entry.detail === '{"phase":"active"}' && recordedAt(entry.at, now) != null);
   return recordedAt(legacy?.at, now);
+}
+
+function badgeReissueCounts(store: Store): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const { action, playerId, detail } of store.data.audit) {
+    if (action !== 'replaceBadge' || typeof playerId !== 'string') continue;
+    const replacement = JSON.parse(detail);
+    // Initial binding and legacy same-tag submissions are not reissues.
+    if (!replacement.expectedUid || replacement.expectedUid === tagUidField(replacement)) continue;
+    counts.set(playerId, (counts.get(playerId) ?? 0) + 1);
+  }
+  return counts;
 }
 
 export function adminSnapshot(store: Store, players: [string, GameEngine][], demo: GameEngine,
@@ -68,6 +82,8 @@ export function adminSnapshot(store: Store, players: [string, GameEngine][], dem
     friends: insights.friends.pairs, checkpoints: 0, missions: 0, battles: insights.battle.total,
     scans: 0, auditActions: store.data.audit.length,
   };
+  const reissueCounts = badgeReissueCounts(store);
+  const ranked: { playerId: string; name: string; reissues: number }[] = [];
   const summaries = players.map(([id, core]) => {
     const state = store.data.players[id];
     const account = accounts[id];
@@ -143,10 +159,15 @@ export function adminSnapshot(store: Store, players: [string, GameEngine][], dem
       checkpoints: collectedCount,
       missions: state.missions.filter(m => recordedAt(m.completedAt, now) != null).length,
       role: core.role,
-      roleLabels: account?.roleLabels ?? ['attendee'],
+      roleLabels: account?.roleLabels ?? defaultRoleLabels,
       boothId: core.boothId,
       canBindStations: core.role === 'staff' && (account?.canBindStations ?? true),
     };
+    const reissues = reissueCounts.get(id);
+    if (reissues != null && summary.accountStatus !== 'removed' && summary.role === AccountRole.user &&
+        summary.roleLabels.length === 1 && summary.roleLabels[0] === 'attendee') {
+      ranked.push({ playerId: id, name: summary.name, reissues });
+    }
     if (summary.checkedIn) metrics.checkedIn++;
     metrics.coins += summary.coins;
     metrics.points += summary.points;
@@ -191,6 +212,12 @@ export function adminSnapshot(store: Store, players: [string, GameEngine][], dem
       };
     }),
   };
+  ranked.sort((a, b) => b.reissues - a.reissues || a.playerId.localeCompare(b.playerId));
+  let rank = 0;
+  const badgeReissueRanking = ranked.map((row, index) => {
+    if (ranked[index - 1]?.reissues !== row.reissues) rank = index + 1;
+    return { ...row, rank };
+  });
   return {
     ...report,
     mode: 'test',
@@ -201,6 +228,7 @@ export function adminSnapshot(store: Store, players: [string, GameEngine][], dem
     serverTime: stamp(now),
     accountMode: 'independent-test-fixtures',
     players: summaries,
+    badgeReissueRanking,
     nfcTags: Object.entries(store.sessionMap('nfcTags')).map(([uid, status]) =>
       ({ uid, status, binding: nfcBindings.get(uid) ?? null })),
     audit: store.data.audit.slice(-200).reverse(),

@@ -10,6 +10,8 @@ const actionErrors = new Map([
   ['stationBinderRequired', '此玩家沒有發卡站綁定權限。'],
   ['tagBoundsInvalid', '標籤下限不得大於上限。'],
   ['invalidBoothUrl', '請輸入不含帳號或密碼的完整 HTTP 或 HTTPS 網址。'],
+  ['boothNotFound', '找不到攤位，請重新整理後再試。'],
+  ['boothExists', '此攤位識別碼已存在。請使用其他識別碼，或從清單編輯原攤位。'],
   ['checkpointNotFound', '找不到打卡小石，請重新整理後再試。'],
   ['checkpointExists', '這個打卡小石編號已存在。'],
   ['tagBindingChanged', '此標籤 ID 的綁定已變更，請重新整理後再試。'],

@@ -7,6 +7,7 @@ const glyphs = {
   players: 'M16 20v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2m18 0v-2a4 4 0 0 0-3-4M9.5 4a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7zm6.5.1a3.5 3.5 0 0 1 0 6.8',
   stations: 'M3 10l2-6h14l2 6M3 10h18m-17 0v10h16V10m-10 10v-6h4v6',
   checkpoints: 'M12 22s7-6 7-12a7 7 0 1 0-14 0c0 6 7 12 7 12zm0-15a3 3 0 1 0 0 6 3 3 0 0 0 0-6z',
+  rankings: 'M3 20h18M4 20v-7h5v7m0 0V7h6v13m0 0V10h5v10',
   audit: 'M7 3h8l4 4v14H5V3h2zm7 0v5h5M9 12h6m-6 4h6',
   refresh: 'M20 9a8 8 0 1 0 0 6m0-11v5h-5',
   arrow: 'M4 12h15m-6-6 6 6-6 6',

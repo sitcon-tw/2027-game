@@ -1,4 +1,17 @@
-import { GameArgumentError, GameMessage } from '../game/engine.ts';
+import { GameArgumentError, GameEngine, GameMessage } from '../game/engine.ts';
+
+const tagUriPrefix = 'https://2027-game.sitcon.party/tag/';
+
+export function tagUidField(a: JsonObject): string {
+  const raw = a.uid;
+  if (typeof raw !== 'string' || raw.length > 100) throw new GameArgumentError(new GameMessage('invalidUid'));
+  if (!raw.startsWith(tagUriPrefix)) return GameEngine.normalizeUid(raw);
+  const uid = raw.slice(tagUriPrefix.length);
+  if (uid.length !== 14 || /[^0-9A-F]/.test(uid)) {
+    throw new GameArgumentError(new GameMessage('invalidUid'));
+  }
+  return uid;
+}
 
 export type JsonObject = Record<string, unknown>;
 

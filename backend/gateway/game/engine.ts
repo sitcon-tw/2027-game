@@ -160,7 +160,7 @@ export class GameEngine implements GameService {
   #scannedPlayers = new Set<string>();
   #globalBindings?: Readonly<Record<string, string>>;
   #bindingConflicts = new Set<string>();
-  #boothConfigs?: Readonly<Record<string, BoothConfig>>;
+  #boothConfigs?: Readonly<Record<string, BoothConfig | null>>;
 
   constructor({ storage, clock = () => new Date(), random = { nextInt: max => Math.floor(Math.random() * max) },
     importedNickname = 'OPass 模擬會眾', initialPhase = EventPhase.before, playerId = 'mock-opass-self',
@@ -202,7 +202,7 @@ export class GameEngine implements GameService {
     this.#bindingConflicts = new Set(conflicts);
   }
 
-  useBoothConfigs(configs: Readonly<Record<string, BoothConfig>> | undefined) {
+  useBoothConfigs(configs: Readonly<Record<string, BoothConfig | null>> | undefined) {
     this.#boothConfigs = configs;
   }
 
@@ -399,7 +399,12 @@ export class GameEngine implements GameService {
 
   get booths() {
     const ids = new Set([...Object.keys(fixtureBooths), ...Object.keys(this.#boothConfigs ?? {})]);
-    return Object.freeze(Array.from(ids, id => this.#booth(id)!));
+    const booths: Booth[] = [];
+    for (const id of ids) {
+      const booth = this.#booth(id);
+      if (booth != null) booths.push(booth);
+    }
+    return Object.freeze(booths);
   }
   get stations() {
     if (this.#currentStations != null) {

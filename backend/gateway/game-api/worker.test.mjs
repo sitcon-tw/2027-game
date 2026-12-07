@@ -136,6 +136,46 @@ test('role roster keeps public labels separate from scanner authorization and au
   assert.deepEqual((await restored.state(a)).me.roles, ['會眾']);
 });
 
+test('badge reissue ranking counts real replacements and only lists attendees', async t => {
+  const api = await fixture(t);
+  const [first, tied, third, staff, speaker, merchant, removed, initial] = await checkedInPlayers(api, 8);
+  const uids = Array.from({ length: 11 }, (_, index) => `04A702${String(index + 1).padStart(8, '0')}`);
+  await api.registerTags(...uids);
+  const replace = (player, expectedUid, uid) => api.admin('replaceBadge', { playerId: player.id, expectedUid, uid });
+  const snapshot = async worker => worker.success(await worker.request('/api/admin/state'));
+  assert.deepEqual((await snapshot(api)).badgeReissueRanking, []);
+
+  api.success(await api.admin('setRoleLabel', { playerId: staff.id, role: 'staff', enabled: true }));
+  api.success(await api.admin('setRoleLabel', { playerId: speaker.id, role: 'speaker', enabled: true }));
+  api.success(await api.admin('role', { playerId: merchant.id, role: 'booth', boothId: 'booth-1' }));
+  for (const [index, player] of [first, tied, third, staff, speaker, merchant, removed].entries()) {
+    api.success(await replace(player, player.uid, tagUri(uids[index])));
+  }
+  api.success(await replace(first, uids[0], uids[7]));
+  api.success(await replace(tied, uids[1], uids[8]));
+  api.success(await replace(third, uids[2], tagUri(uids[2])));
+  expectError(await replace(third, third.uid, uids[9]), 409, 'game_rule', 'badgeBindingChanged');
+  api.nextWriteFails();
+  expectError(await replace(third, uids[2], uids[9]), 503, 'storage_unavailable', 'apiInternalError');
+  api.success(await api.admin('unbindBadge', { playerId: initial.id, uid: initial.uid }));
+  api.success(await replace(initial, '', uids[10]));
+  api.success(await api.admin('setUserStatus', { playerId: removed.id, expectedStatus: 'active', status: 'removed' }));
+
+  const expected = [first, tied].sort((a, b) => a.id.localeCompare(b.id))
+    .map(({ id }) => ({ playerId: id, name: `測試會眾 ${id}`, reissues: 2, rank: 1 }));
+  expected.push({ playerId: third.id, name: `測試會眾 ${third.id}`, reissues: 1, rank: 3 });
+  assert.deepEqual((await snapshot(api)).badgeReissueRanking, expected);
+  assert.equal(Object.hasOwn(await api.state(first), 'badgeReissueRanking'), false);
+
+  const saved = JSON.parse(api.document);
+  const legacyNoOp = { ...saved.audit.find(entry => entry.action === 'replaceBadge'), playerId: third.id,
+    detail: JSON.stringify({ playerId: third.id, expectedUid: uids[2], uid: uids[2].match(/../g).join(':').toLowerCase() }) };
+  // Older successful reissues still count beyond the dashboard's latest 200 audit rows.
+  saved.audit.push(...Array.from({ length: 200 }, () => legacyNoOp));
+  const restored = await fixture(t, { savedDocument: JSON.stringify(saved), jwtKey: api.jwtKey });
+  assert.deepEqual((await snapshot(restored)).badgeReissueRanking, expected);
+});
+
 test('admin history returns only the selected player, with a stable private cursor', async t => {
   const api = await fixture(t);
   const [a, b] = await checkedInPlayers(api, 2);
@@ -901,6 +941,52 @@ test('configured booths bind registered tags and record task or visit without du
   assert.equal(Object.hasOwn(JSON.parse(invalid.document).players[player.id].scans, 'unsafe-url'), false);
 });
 
+test('booth removal releases tags and assignments atomically and keeps progress across restart', async t => {
+  const api = await fixture(t);
+  const [visitor, merchant] = await checkedInPlayers(api, 2);
+  const config = { boothId: 'booth-removable', name: 'New booth', url: 'https://example.com/', hasTask: true };
+  const remove = boothId => api.admin('removeBooth', { boothId });
+  const [tag, secondTag] = ['04A70000000011', '04A70000000012'];
+  await api.registerTags(tag, secondTag);
+  api.success(await api.admin('addBooth', config));
+  expectError(await api.admin('addBooth', { ...config, name: 'Duplicate' }), 409, 'booth_exists', 'boothExists');
+  for (const uid of [tag, secondTag]) api.success(await api.admin('bindBoothTag', { boothId: config.boothId, uid }));
+  api.success(await api.admin('role', { playerId: merchant.id, role: 'booth', boothId: config.boothId }));
+  const completed = api.success(await scanPeer(api, merchant, visitor, 'complete-removable', 'booth')).result;
+  assert.equal(completed.booth.completed, true);
+  api.success(await api.action(visitor, 'scan', { uid: tag, scanId: 'visit-removable' }));
+  expectError(await api.action(visitor, 'removeBooth', { boothId: config.boothId }),
+    403, 'player_action_forbidden', 'apiPlayerActionForbidden');
+
+  const before = api.document;
+  api.nextWriteFails();
+  expectError(await remove(config.boothId), 503, 'storage_unavailable', 'apiInternalError');
+  assert.equal(api.document, before);
+  assert.equal((await api.state(merchant)).role, 'booth');
+
+  const removed = api.success(await remove(config.boothId));
+  assert.equal(removed.booths.some(booth => booth.id === config.boothId), false);
+  assert.equal(removed.players.find(({ id }) => id === merchant.id).boothId, null);
+  assert.deepEqual(removed.nfcTags.filter(({ uid }) => uid === tag || uid === secondTag),
+    [tag, secondTag].map(uid => ({ uid, status: 'active', binding: null })));
+  assert.equal(removed.audit[0].action, 'removeBooth');
+  expectError(await remove(config.boothId), 404, 'booth_not_found', 'boothNotFound');
+  expectError(await api.action(visitor, 'scan', { uid: tag, scanId: 'visit-removable' }), 409, 'game_rule', 'scanBindingChanged');
+  expectError(await scanPeer(api, merchant, visitor, 'after-removal', 'booth'), 403, 'role_forbidden', 'operatorPermission');
+  expectError(await api.admin('bindBoothTag', { boothId: config.boothId, uid: tag }), 422, 'invalid_argument', 'boothNotFound');
+  api.success(await remove('booth-1'));
+
+  const restored = await fixture(t, { savedDocument: api.document, jwtKey: api.jwtKey });
+  const state = await restored.state(visitor);
+  assert.equal(state.booths.some(booth => booth.id === config.boothId || booth.id === 'booth-1'), false);
+  assert.equal(state.packs, (await api.state(visitor)).packs);
+  const recreated = restored.success(await restored.admin('addBooth', config));
+  const booth = recreated.booths.find(({ id }) => id === config.boothId);
+  assert.deepEqual([booth.visits, booth.completions], [1, 1]);
+  restored.success(await restored.admin('bindBoothTag', { boothId: config.boothId, uid: tag }));
+  assert.equal((await restored.state(merchant)).role, 'user');
+});
+
 test('only a fresh reciprocal player scan commits both consent effects and their receipt', async t => {
   const api = await fixture(t);
   const [a, b, c] = await checkedInPlayers(api, 3);
@@ -1411,6 +1497,10 @@ test('event close settles locked picks immediately and freezes rank, recap, and 
   assert.equal((await api.state(c)).multiplayer.battle, null);
   assert.deepEqual((await api.state(d)).hand, [4, 4, 4, 0]);
   assert.equal(close.closeout.closedAt, closeAt);
+  const finalRankings = Object.fromEntries(Object.entries(ended.rankings).map(([metric, entries]) => [
+    metric, entries.map(({ player: { id, name }, value }) => ({ id, name, value })),
+  ]));
+  assert.deepEqual(close.finalRankings, finalRankings);
   const restarted = await fixture(t, { savedDocument: api.document, jwtKey: api.jwtKey, initialTime: closeAt });
   restarted.success(await restarted.action(a, 'saveProfile', { tags: profileTags, nickname: 'After closing', contact: 'Updated' }));
   restarted.success(await restarted.admin('adjustInventory', {
@@ -1420,9 +1510,12 @@ test('event close settles locked picks immediately and freezes rank, recap, and 
   assert.equal(edited.me.name, 'After closing');
   assert.deepEqual(edited.recap, ended.recap);
   assert.deepEqual(edited.rankings, ended.rankings);
-  assert.deepEqual(restarted.success(await restarted.request('/api/admin/state')).closeout, close.closeout);
+  const adminAfterEdit = restarted.success(await restarted.request('/api/admin/state'));
+  assert.deepEqual(adminAfterEdit.closeout, close.closeout);
+  assert.deepEqual(adminAfterEdit.finalRankings, finalRankings);
   const reopened = restarted.success(await restarted.admin('phase', { phase: 'active' }));
   assert.equal(reopened.closeout, null);
+  assert.equal(reopened.finalRankings, null);
   assert.equal((await restarted.state(a)).recap, null);
   assert.equal((await restarted.state(a)).points, ended.points + 100);
 });

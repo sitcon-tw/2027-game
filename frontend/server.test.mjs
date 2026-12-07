@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { allowsPeer, createDashboardRenderer, createDashboardServer, isPrivateAddress, portNumber } from './server.mjs';
 import { dashboardRequest } from './app/api.js';
 import { describeApiError } from './app/api_error.js';
-import { confirmationFor } from './app/game.js';
+import { confirmationFor, gameplayRanking } from './app/game.js';
 import { routes } from './app/routes.js';
 
 let nextApp;
@@ -138,7 +138,7 @@ test('gateway proxies only fixed admin API paths without credentials', async (co
   assert.equal(received.length, 1);
 });
 
-test('Next renders seven distinct dashboard pages with fresh matching strict CSP nonces', async (context) => {
+test('Next renders all dashboard pages with fresh matching strict CSP nonces', async (context) => {
   const frontend = createDashboardServer({ render: renderWithNext });
   const port = await listen(frontend);
   context.after(() => shutdown(frontend));
@@ -279,6 +279,17 @@ test('registry confirmations distinguish keeping a binding from permanently rele
     action: 'setNfcStatus', args: { uid, status: 'removed', expectedStatus: 'disabled' },
   }, state);
   assert.match(remove.detail, /04ABCDEF123456.*目前狀態：停用.*打卡小石 checkpoint-5.*解除現有綁定.*無法重新啟用/);
+});
+
+test('gameplay rankings exclude unchecked or disabled accounts and use frozen rankings after closeout', () => {
+  const one = { id: 'p-a', name: 'One', points: 10, friends: 1, checkedIn: true, accountStatus: 'active' };
+  const two = { ...one, id: 'p-b', name: 'Two', friends: 3 };
+  const state = { players: [two, { ...one, id: 'p-disabled', points: 100, accountStatus: 'disabled' },
+    { ...one, id: 'p-unchecked', points: 100, checkedIn: false }, one] };
+  assert.deepEqual(gameplayRanking(state, 'points').map(({ id }) => id), ['p-a', 'p-b']);
+  assert.deepEqual(gameplayRanking(state, 'friends').map(({ value }) => value), [3, 1]);
+  const points = [{ id: 'p-b', name: 'Original display name', value: 23 }];
+  assert.deepEqual(gameplayRanking({ ...state, finalRankings: { points } }, 'points'), points);
 });
 
 test('configuration accepts remote backend origins and rejects ambiguous deployment configuration', () => {

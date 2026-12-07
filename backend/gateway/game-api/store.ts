@@ -79,7 +79,8 @@ type Document = Partial<SessionIndexes> & {
   outgoingFriendOffers?: unknown;
   removedStations?: string[];
   checkpointConfigs?: Index<string | null>;
-  booths?: Index<BoothConfig>;
+  // A null overlay hides a built-in booth without erasing player progress.
+  booths?: Index<BoothConfig | null>;
   scanBindingRevisions?: Index<number>;
   bindings: Index<string>;
   bindingConflicts: string[];
