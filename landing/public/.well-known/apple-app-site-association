@@ -1,0 +1,11 @@
+{
+  "applinks": {
+    "apps": [],
+    "details": [
+      {
+        "appID": "9UZ879Y8DL.org.sitcon.game101010",
+        "paths": ["/tag/*", "/early-bird"]
+      }
+    ]
+  }
+}
