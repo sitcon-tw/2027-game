@@ -3,7 +3,10 @@ import {
   HatchResult, LedgerEntry, Mission, PlayerCard, RankEntry, RoundResult, ScanResult, Station,
   cardIndex, handCards,
 } from './service.ts';
-import type { AccountRole, EventPhase, GameView, MessageWire } from './service.ts';
+import type {
+  AccountRole, CheckpointScan, CompletedBattleMission, EarlyReward, EventPhase, FriendStatus, GameView, LedgerFacts,
+  MessageWire, MissionProgress, ScanBattle, StationClaim,
+} from './service.ts';
 import { optionalDate, parseDate, stamp } from './time.ts';
 
 // Public protocol. Private core persistence is never sent to players.
@@ -17,6 +20,7 @@ export interface PrivatePlayerWire {
   contact?: string;
   planet?: number | null;
   style?: number;
+  roles?: readonly string[];
 }
 export interface PlayerWire extends Required<PrivatePlayerWire> {
   roles: readonly string[];
@@ -25,6 +29,7 @@ export interface BoothWire {
   id: string;
   name: string;
   url: string;
+  hasTask: boolean;
   visited: boolean;
   completed: boolean;
 }
@@ -33,8 +38,10 @@ export interface StationWire {
   name: string;
   packs: number;
   limit: number;
-  remaining: number;
+  remaining: number | null;
   open: boolean;
+  opensAt: string | null;
+  closesAt: string | null;
 }
 export interface RoundWire {
   mine: number;
@@ -42,6 +49,8 @@ export interface RoundWire {
   outcome: number;
   automatic: boolean;
   wild: boolean;
+  opponentAutomatic?: boolean;
+  opponentWild?: boolean;
 }
 export interface BattleWire<Player = PlayerWire> {
   id: string;
@@ -50,22 +59,36 @@ export interface BattleWire<Player = PlayerWire> {
   accepted: boolean;
   finished: boolean;
   peekUsed: boolean;
+  opponentPeekUsed?: boolean;
   opponentHand: readonly number[];
   rounds: readonly RoundWire[];
 }
+interface ScanBattleWire extends Omit<ScanBattle, 'reason' | 'cooldownEndsAt'> {
+  reason: MessageWire | null;
+  cooldownEndsAt: string | null;
+}
+
 export interface ScanWire<Player = PlayerWire> {
   kind: string;
   message: MessageWire;
   uid: string | null;
   player: Player | null;
   booth: BoothWire | null;
-  station: StationWire | null;
+  station: StationWire | StationClaim | null;
   targetPlayerId: string | null;
   repeated: boolean;
   openPacks: boolean;
+  scannedAt: string | null;
+  missionProgress: readonly MissionProgress[];
+  friendStatus: FriendStatus | null;
+  battle: ScanBattleWire | null;
+  checkpoint: CheckpointScan | null;
 }
 export interface HatchWire {
   planet: number;
+  seriesWildCards: number;
+  seriesPeekCards: number;
+  seriesPacks: number;
   seriesCompleted: boolean;
 }
 export interface LedgerWire {
@@ -73,7 +96,7 @@ export interface LedgerWire {
   reason: string;
   detail: string;
   coins: number;
-  args?: Readonly<Record<string, unknown>>;
+  args?: LedgerFacts;
 }
 export interface BattleRecordWire<Player = PlayerWire> {
   battle: BattleWire<Player>;
@@ -81,6 +104,8 @@ export interface BattleRecordWire<Player = PlayerWire> {
   points: number;
   coins: number;
   reward: number | null;
+  newFriend?: boolean;
+  completedMissions?: readonly CompletedBattleMission[];
 }
 export interface MissionWire {
   tag: string;
@@ -88,13 +113,40 @@ export interface MissionWire {
   own: boolean;
   friends: readonly string[];
   completedAt: string | null;
+  current: number;
+  target: number;
+  rewardCoins: number | null;
+  contributors: readonly string[];
 }
+export interface RecapWire {
+  closedAt: string;
+  battles: number;
+  wins: number;
+  draws: number;
+  losses: number;
+  playedCards: readonly number[];
+  planets: number;
+  completeSeries: number;
+  checkpoints: number;
+  checkpointTotal: number;
+  friends: number;
+  missions: number;
+  missionTotal: number;
+}
+
 export interface GameWire {
   version: number;
   me: PlayerWire;
   checkedIn: boolean;
   badgeUid: string | null;
   earlyClaimed: boolean;
+  earlyUnlocked: boolean;
+  earlyReward: EarlyReward | null;
+  battlesOpen: boolean;
+  shopOpen: boolean;
+  canBindStations: boolean;
+  postcardUnlocked: boolean;
+  recap?: RecapWire | null;
   tutorialSeen: boolean;
   role: AccountRole;
   boothId: string | null;
@@ -107,7 +159,7 @@ export interface GameWire {
   planets: readonly number[];
   planetDates: Readonly<Record<string, string>>;
   missions: readonly MissionWire[];
-  checkpoints: readonly { number: number; area: string; collectedAt: string | null; hint: MessageWire | null }[];
+  checkpoints: readonly { number: number; area: string | null; limited: boolean; collectedAt: string | null; hint: MessageWire | null }[];
   friends: readonly PlayerWire[];
   friendMethods: Readonly<Record<string, string>>;
   demoPlayers: readonly PlayerWire[];
@@ -127,27 +179,33 @@ export interface GameWire {
   rankings: Readonly<Record<string, readonly { player: PlayerWire; value: number }[]>>;
 }
 
-export function playerToWire(p: PlayerCard): PlayerWire {
-  return { id: p.id, name: p.name, tags: p.tags, contact: p.contact, planet: p.planet, style: p.style, roles: p.roles };
+export function playerToWire(p: PlayerCard, includeContact = true): PlayerWire {
+  return {
+    id: p.id, name: p.name, tags: p.tags, contact: includeContact ? p.contact : '',
+    planet: p.planet, style: p.style, roles: p.roles,
+  };
 }
 export const playerFromWire = (p: PlayerWire) => new PlayerCard(p);
 
 export function boothToWire(b: Booth): BoothWire {
-  return { id: b.id, name: b.name, url: b.url, visited: b.visited, completed: b.completed };
+  return { id: b.id, name: b.name, url: b.url, hasTask: b.hasTask, visited: b.visited, completed: b.completed };
 }
-export const boothFromWire = (b: BoothWire) => new Booth(b);
+export const boothFromWire = (b: Omit<BoothWire, 'hasTask'> & Partial<Pick<BoothWire, 'hasTask'>>) => new Booth(b);
 
 export function stationToWire(s: Station): StationWire {
-  return { id: s.id, name: s.name, packs: s.packs, limit: s.limit, remaining: s.remaining, open: s.open };
+  return { id: s.id, name: s.name, packs: s.packs, limit: s.limit, remaining: s.remaining, open: s.open,
+    opensAt: s.opensAt, closesAt: s.closesAt };
 }
-export const stationFromWire = (s: StationWire) => new Station(s);
+export const stationFromWire = (s: Omit<StationWire, 'opensAt' | 'closesAt'> & Partial<Pick<StationWire, 'opensAt' | 'closesAt'>>) => new Station(s);
 
 export function battleToWire(b: Battle): BattleWire {
   return {
-    id: b.id, opponent: playerToWire(b.opponent), deadline: stamp(b.deadline),
-    accepted: b.accepted, finished: b.finished, peekUsed: b.peekUsed, opponentHand: b.opponentHand,
+    id: b.id, opponent: playerToWire(b.opponent, false), deadline: stamp(b.deadline),
+    accepted: b.accepted, finished: b.finished, peekUsed: b.peekUsed, opponentPeekUsed: b.opponentPeekUsed,
+    opponentHand: b.peekUsed ? b.opponentHand : [0, 0, 0, 0],
     rounds: b.rounds.map(r => ({
       mine: cardIndex(r.mine), opponent: cardIndex(r.opponent), outcome: r.outcome, automatic: r.automatic, wild: r.wild,
+      opponentAutomatic: r.opponentAutomatic, opponentWild: r.opponentWild,
     })),
   };
 }
@@ -158,27 +216,53 @@ export function battleFromWire(b: BattleWire): Battle {
 }
 
 export function scanToWire(r: ScanResult): ScanWire {
+  const battle = r.battle;
   return {
     kind: r.kind, message: r.message.toJson(), uid: r.uid,
     player: r.player == null ? null : playerToWire(r.player),
     booth: r.booth == null ? null : boothToWire(r.booth),
-    station: r.station == null ? null : stationToWire(r.station),
+    station: r.station instanceof Station ? stationToWire(r.station) : r.station,
     targetPlayerId: r.targetPlayerId, repeated: r.repeated, openPacks: r.openPacks,
+    scannedAt: r.scannedAt == null ? null : stamp(r.scannedAt),
+    missionProgress: r.missionProgress, friendStatus: r.friendStatus, checkpoint: r.checkpoint,
+    battle: battle == null ? null : {
+      ...battle, reason: battle.reason?.toJson() ?? null,
+      cooldownEndsAt: battle.cooldownEndsAt == null ? null : stamp(battle.cooldownEndsAt),
+    },
   };
 }
 export function scanFromWire(r: ScanWire): ScanResult {
+  const battle = r.battle;
   return new ScanResult(r.kind, GameMessage.fromJson(r.message), {
     uid: r.uid, player: r.player == null ? null : playerFromWire(r.player),
     booth: r.booth == null ? null : boothFromWire(r.booth),
-    station: r.station == null ? null : stationFromWire(r.station),
+    station: r.station == null || 'result' in r.station ? r.station : stationFromWire(r.station),
     targetPlayerId: r.targetPlayerId, repeated: r.repeated, openPacks: r.openPacks,
+    scannedAt: optionalDate(r.scannedAt), missionProgress: r.missionProgress,
+    friendStatus: r.friendStatus, checkpoint: r.checkpoint,
+    battle: battle == null ? null : {
+      ...battle, reason: battle.reason == null ? null : GameMessage.fromJson(battle.reason),
+      cooldownEndsAt: optionalDate(battle.cooldownEndsAt),
+    },
   });
 }
 
-export const hatchToWire = (r: HatchResult): HatchWire => ({ planet: r.planet, seriesCompleted: r.seriesCompleted });
-export const hatchFromWire = (r: HatchWire) => new HatchResult(r.planet, r.seriesCompleted);
+export const hatchToWire = (r: HatchResult): HatchWire => ({
+  planet: r.planet, seriesCompleted: r.seriesCompleted,
+  seriesWildCards: r.seriesWildCards, seriesPeekCards: r.seriesPeekCards, seriesPacks: r.seriesPacks,
+});
+export const hatchFromWire = (r: HatchWire) =>
+  new HatchResult(r.planet, r.seriesCompleted, r.seriesWildCards, r.seriesPeekCards, r.seriesPacks);
 
-export function gameToWire(g: GameView): GameWire {
+export function missionToWire(m: Mission): MissionWire {
+  return {
+    tag: m.tag, category: m.category, own: m.own, friends: m.friends,
+    current: m.progress, target: m.target, rewardCoins: m.rewardCoins, contributors: m.contributors,
+    completedAt: m.completedAt == null ? null : stamp(m.completedAt),
+  };
+}
+
+export function gameToWire(g: GameView, { rankings, recap }: { rankings?: GameWire['rankings']; recap?: RecapWire | null } = {}): GameWire {
   const demoPlayers = g.demoPlayers;
   const battle = g.battle;
   const cooldown = g.cooldownUntil;
@@ -187,32 +271,35 @@ export function gameToWire(g: GameView): GameWire {
     me: playerToWire(g.me),
     badgeUid: g.badgeUid,
     checkedIn: g.checkedIn, earlyClaimed: g.earlyClaimed, tutorialSeen: g.tutorialSeen,
+    earlyUnlocked: g.earlyUnlocked, earlyReward: g.earlyReward,
+    battlesOpen: g.battlesOpen, shopOpen: g.shopOpen, canBindStations: g.canBindStations,
+    postcardUnlocked: g.postcardUnlocked,
+    ...(recap === undefined ? {} : { recap }),
     role: g.role, boothId: g.boothId, phase: g.phase,
     hand: g.hand, coins: g.coins, points: g.points, packs: g.packs, peekCards: g.peekCards,
     planets: [...g.planets],
     planetDates: Object.fromEntries([...g.planetDates].map(([k, v]) => [k, stamp(v)])),
-    missions: g.missions.map(m => ({
-      tag: m.tag, category: m.category, own: m.own, friends: m.friends,
-      completedAt: m.completedAt == null ? null : stamp(m.completedAt),
-    })),
+    missions: g.missions.map(missionToWire),
     checkpoints: g.checkpoints.map(c => ({
-      number: c.number, area: c.area,
+      number: c.number, area: c.collectedAt != null || c.hint != null ? c.area : null, limited: c.limited,
       collectedAt: c.collectedAt == null ? null : stamp(c.collectedAt), hint: c.hint?.toJson() ?? null,
     })),
-    friends: g.friends.map(playerToWire), friendMethods: g.friendMethods,
-    demoPlayers: demoPlayers.map(playerToWire), booths: g.booths.map(boothToWire), stations: g.stations.map(stationToWire),
+    friends: g.friends.map(p => playerToWire(p)), friendMethods: g.friendMethods,
+    demoPlayers: demoPlayers.map(p => playerToWire(p, false)),
+    booths: g.booths.map(boothToWire), stations: g.stations.map(stationToWire),
     ledger: g.ledger.map(l => ({ at: stamp(l.at), reason: l.reason, detail: l.detail, coins: l.coins, args: l.args })),
     history: g.history.map(h => ({
       battle: battleToWire(h.battle), at: stamp(h.at), points: h.points, coins: h.coins,
       reward: h.reward == null ? null : cardIndex(h.reward),
+      newFriend: h.newFriend, completedMissions: h.completedMissions,
     })),
     battle: battle == null ? null : battleToWire(battle), cooldownUntil: cooldown == null ? null : stamp(cooldown),
     hintCredits: g.hintCredits, hintRemainder: g.hintRemainder,
     randomEggPrice: g.randomEggPrice, seriesEggPrice: g.seriesEggPrice, parameters: g.parameters,
     battleBlocked: Object.fromEntries(demoPlayers.map(p => [p.id, g.battleBlocked(p)?.toJson() ?? null])),
     unknownBattleBlocked: g.battleBlocked(new PlayerCard({ id: '', name: '', tags: [] }))?.toJson() ?? null,
-    rankings: Object.fromEntries(rankingMetrics.map(metric => [metric, g.ranking(metric).map(r => ({
-      player: playerToWire(r.player), value: r.value,
+    rankings: rankings ?? Object.fromEntries(rankingMetrics.map(metric => [metric, g.ranking(metric).map(r => ({
+      player: playerToWire(r.player, false), value: r.value,
     }))])),
   };
 }
@@ -226,6 +313,12 @@ export class GameSnapshot implements GameView {
   readonly me: PlayerCard;
   readonly checkedIn: boolean;
   readonly earlyClaimed: boolean;
+  readonly earlyUnlocked: boolean;
+  readonly earlyReward: EarlyReward | null;
+  readonly battlesOpen: boolean;
+  readonly shopOpen: boolean;
+  readonly canBindStations: boolean;
+  readonly postcardUnlocked: boolean;
   readonly tutorialSeen: boolean;
   readonly role: AccountRole;
   readonly boothId: string | null;
@@ -266,6 +359,12 @@ export class GameSnapshot implements GameView {
     this.checkedIn = json.checkedIn;
     this.badgeUid = json.badgeUid;
     this.earlyClaimed = json.earlyClaimed;
+    this.earlyUnlocked = json.earlyUnlocked;
+    this.earlyReward = json.earlyReward;
+    this.battlesOpen = json.battlesOpen;
+    this.shopOpen = json.shopOpen;
+    this.canBindStations = json.canBindStations;
+    this.postcardUnlocked = json.postcardUnlocked;
     this.tutorialSeen = json.tutorialSeen;
     this.role = json.role;
     this.boothId = json.boothId;
@@ -287,6 +386,7 @@ export class GameSnapshot implements GameView {
     this.ledger = Object.freeze(json.ledger.map(l => new LedgerEntry(parseDate(l.at), l.reason, l.detail, l)));
     this.history = Object.freeze(json.history.map(h => new BattleRecord(
       battleFromWire(h.battle), parseDate(h.at), h.points, h.coins, h.reward == null ? null : handCards[h.reward],
+      h,
     )));
     this.battle = json.battle == null ? null : battleFromWire(json.battle);
     this.cooldownUntil = optionalDate(json.cooldownUntil);

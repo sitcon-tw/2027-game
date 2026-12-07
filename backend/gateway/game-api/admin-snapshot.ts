@@ -1,58 +1,125 @@
-import { GameEngine, boothToWire, stationToWire } from '../game/engine.ts';
+import { boothToWire, stationToWire } from '../game/engine.ts';
+import type { BoothWire, GameEngine, StationWire } from '../game/engine.ts';
 import { checkpointNumberForTarget } from '../game/fixtures.ts';
-import { isBefore, parseDate, stamp } from '../game/time.ts';
+import { addSeconds, isBefore, stamp } from '../game/time.ts';
+import type { Heat } from './activity-metrics.ts';
+import { organizerMetrics, recordedAt } from './organizer-metrics.ts';
+import type { OrganizerInsights } from './organizer-metrics.ts';
 import type { Store } from './store.ts';
+import { stationTotals } from './station-inventory.ts';
 
-const uidPattern = /UID=([0-9A-F]{14})/;
-const checkpointNumbers = new Map(Array.from({ length: 42 }, (_, i) => [GameEngine.checkpointUid(i + 1), i + 1]));
+export interface AdminReport {
+  heat: Heat;
+  insights: OrganizerInsights;
+  metrics: {
+    players: number; checkedIn: number; coins: number; points: number; packs: number; handTotal: number; planets: number;
+    friends: number; checkpoints: number; missions: number; battles: number; scans: number; auditActions: number;
+  };
+  stations: (StationWire & {
+    boundUids: string[]; isOpen: boolean; stockUnknown: boolean; recipients: number;
+    packsGranted: number | null; lastScan: string | null;
+    staffBindings: { uid: string; playerId: string; at: string }[];
+  })[];
+  booths: (BoothWire & { boundUids: string[]; visits: number; completions: number })[];
+  checkpoints: {
+    number: number; area: string; scans: number; collected: boolean; collectedPlayers: number;
+    boundUids: string[]; firstScan: string | null; lastScan: string | null;
+    uniqueScanners: number; collectionRate: number; unswept: boolean;
+  }[];
+}
 
-export function adminSnapshot(store: Store, players: [string, GameEngine][], demo: GameEngine, clock: () => Date) {
-  const checkpoints = demo.checkpoints.map(({ number, area }) =>
-    ({ number, area, scans: 0, collectedPlayers: 0, last: null as Date | null }));
-  const checkpointByTag = new Map(checkpointNumbers);
+function phaseStartedAt(store: Store, now: Date): Date | undefined {
+  const saved = recordedAt(store.data.eventStartedAt, now);
+  if (saved != null) return saved;
+  // Older admin actions wrote this exact allowlisted JSON payload.
+  const legacy = store.data.audit.findLast(entry => entry.action === 'phase' &&
+    entry.detail === '{"phase":"active"}' && recordedAt(entry.at, now) != null);
+  return recordedAt(legacy?.at, now);
+}
+
+export function adminSnapshot(store: Store, players: [string, GameEngine][], demo: GameEngine,
+  clock: () => Date, { fresh = false } = {}) {
+  const now = clock();
+  const { heat, insights } = organizerMetrics(store, now, fresh);
+  const accounts = store.sessionMap('accounts');
+  const checkpoints = demo.checkpoints.map(({ number, area }) => ({
+    number, area, scans: 0, collectedPlayers: 0, uniqueScanners: 0, checkedInScanners: 0,
+    first: undefined as Date | undefined, last: undefined as Date | undefined,
+  }));
+  const checkpointByNumber = new Map(checkpoints.map(checkpoint => [checkpoint.number, checkpoint]));
+  const noteScan = (checkpoint: (typeof checkpoints)[number], at: Date) => {
+    if (checkpoint.first == null || isBefore(at, checkpoint.first)) checkpoint.first = at;
+    if (checkpoint.last == null || isBefore(checkpoint.last, at)) checkpoint.last = at;
+  };
+  const nfcBindings = new Map<string, { kind: 'player' | 'station' | 'checkpoint' | 'booth'; target: string }>();
   const uidsByTarget = new Map<string, string[]>();
   const conflicts = new Set(store.data.bindingConflicts);
+  const booths = new Map(demo.booths.map(booth => [booth.id, { ...boothToWire(booth), visits: 0, completions: 0 }]));
   for (const [uid, target] of Object.entries(store.data.bindings)) {
     if (conflicts.has(uid)) continue;
     const number = checkpointNumberForTarget(target);
-    if (number !== undefined && !checkpointByTag.has(uid)) checkpointByTag.set(uid, number);
+    nfcBindings.set(uid, { kind: number != null ? 'checkpoint' : booths.has(target) ? 'booth' : 'station', target });
     const uids = uidsByTarget.get(target);
     if (uids) uids.push(uid);
     else uidsByTarget.set(target, [uid]);
   }
-  const recentLedger: { playerId: string; at: string; reason: string; detail: string; coins: number }[] = [];
   const metrics = {
     players: players.length, checkedIn: 0, coins: 0, points: 0, packs: 0, handTotal: 0, planets: 0,
-    friends: 0, checkpoints: 0, missions: 0, battles: 0, scans: 0, auditActions: store.data.audit.length,
+    friends: insights.friends.pairs, checkpoints: 0, missions: 0, battles: insights.battle.total,
+    scans: 0, auditActions: store.data.audit.length,
   };
   const summaries = players.map(([id, core]) => {
     const state = store.data.players[id];
-    for (const entry of state.ledger) {
-      if (entry.reason !== 'scan.checkpoint' && entry.reason !== 'scan.checkpoint.repeat') continue;
-      const uid = uidPattern.exec(entry.detail)?.[1];
-      const number = Number(/打卡小石([0-9]+)/.exec(entry.detail)?.[1]) ||
-        (uid === undefined ? undefined : checkpointByTag.get(uid));
-      if (number !== undefined && number >= 1 && number <= checkpoints.length) {
-        const checkpoint = checkpoints[number - 1];
-        const at = parseDate(entry.at);
-        if (checkpoint.last == null || isBefore(checkpoint.last, at)) checkpoint.last = at;
-      }
+    const account = accounts[id];
+    const badge = core.badgeUid;
+    if (badge != null && !conflicts.has(badge)) {
+      if (nfcBindings.has(badge)) {
+        conflicts.add(badge);
+        nfcBindings.delete(badge);
+      } else nfcBindings.set(badge, { kind: 'player', target: id });
     }
-    for (const checkpoint of checkpoints) {
-      const recordedAt = state.checkpoints[checkpoint.number];
-      if (recordedAt != null) {
-        checkpoint.collectedPlayers++;
-        const at = parseDate(recordedAt);
-        if (checkpoint.last == null || isBefore(checkpoint.last, at)) checkpoint.last = at;
-      }
+    for (const boothId of new Set(state.boothVisited)) {
+      const booth = booths.get(boothId);
+      if (booth != null) booth.visits++;
     }
+    for (const boothId of new Set(state.boothCompleted)) {
+      const booth = booths.get(boothId);
+      if (booth != null) booth.completions++;
+    }
+    const scannedCheckpoints = new Set<number>();
+    const observedCollections = new Set<number>();
+    let collectedCount = 0;
     for (const scan of Object.values(state.scans)) {
-      const number = scan.kind === 'checkpoint' ? scan.message?.args?.number : undefined;
-      if (typeof number === 'number' && Number.isInteger(number) && checkpoints[number - 1]) checkpoints[number - 1].scans++;
       metrics.scans++;
+      const number = scan.kind === 'checkpoint' ? scan.checkpoint?.number ?? scan.message?.args?.number : undefined;
+      const checkpoint = typeof number === 'number' ? checkpointByNumber.get(number) : undefined;
+      if (checkpoint == null) continue;
+      const scanned = recordedAt(scan.scannedAt, now);
+      if (scanned == null) continue;
+      checkpoint.scans++;
+      scannedCheckpoints.add(checkpoint.number);
+      if (scan.checkpoint?.result === 'collected' || state.checkpoints[checkpoint.number] === scan.scannedAt) {
+        observedCollections.add(checkpoint.number);
+      }
+      noteScan(checkpoint, scanned);
     }
-    for (const log of core.ledger) {
-      recentLedger.push({ playerId: id, at: stamp(log.at), reason: log.reason, detail: log.detail, coins: log.coins });
+    for (const [key, recorded] of Object.entries(state.checkpoints)) {
+      const collected = recordedAt(recorded, now);
+      if (collected == null) continue;
+      collectedCount++;
+      const checkpoint = checkpointByNumber.get(Number(key));
+      if (checkpoint == null) continue;
+      checkpoint.collectedPlayers++;
+      // A persisted collection proves one scan even on a legacy save whose
+      // receipt did not include a timestamp.
+      if (!observedCollections.has(checkpoint.number)) checkpoint.scans++;
+      scannedCheckpoints.add(checkpoint.number);
+      noteScan(checkpoint, collected);
+    }
+    for (const number of scannedCheckpoints) {
+      const checkpoint = checkpointByNumber.get(number)!;
+      checkpoint.uniqueScanners++;
+      if (core.checkedIn) checkpoint.checkedInScanners++;
     }
     const hand = core.hand;
     const ownedPlanets = [...core.planets];
@@ -61,6 +128,7 @@ export function adminSnapshot(store: Store, players: [string, GameEngine][], dem
       name: core.me.name,
       checkedIn: core.checkedIn,
       badgeUid: core.badgeUid,
+      accountStatus: account?.status ?? null,
       coins: core.coins,
       points: core.points,
       packs: core.packs,
@@ -70,11 +138,14 @@ export function adminSnapshot(store: Store, players: [string, GameEngine][], dem
       ownedPlanets,
       handTotal: hand.reduce((sum, n) => sum + n, 0),
       planets: ownedPlanets.length,
-      friends: core.friends.length,
-      checkpoints: core.checkpoints.filter(c => c.collectedAt != null).length,
-      missions: core.missions.filter(m => m.completedAt != null).length,
+      friends: Object.keys(state.friends).reduce((count, peer) =>
+        count + Number(accounts[peer]?.status === 'active' && Object.hasOwn(store.data.players, peer)), 0),
+      checkpoints: collectedCount,
+      missions: state.missions.filter(m => recordedAt(m.completedAt, now) != null).length,
       role: core.role,
+      roleLabels: account?.roleLabels ?? ['attendee'],
       boothId: core.boothId,
+      canBindStations: core.role === 'staff' && (account?.canBindStations ?? true),
     };
     if (summary.checkedIn) metrics.checkedIn++;
     metrics.coins += summary.coins;
@@ -82,36 +153,57 @@ export function adminSnapshot(store: Store, players: [string, GameEngine][], dem
     metrics.packs += summary.packs;
     metrics.handTotal += summary.handTotal;
     metrics.planets += summary.planets;
-    metrics.friends += summary.friends;
     metrics.checkpoints += summary.checkpoints;
     metrics.missions += summary.missions;
-    metrics.battles += core.history.length;
     return summary;
   });
-  recentLedger.sort((a, b) => a.at < b.at ? 1 : a.at > b.at ? -1 : 0);
-  const stationsByPlayer = players.map(([id, core]) => [id, core.stations] as const);
+  const stockStats = stationTotals(players.map(([id]) => store.data.players[id]));
+  const started = store.data.phase === 'active' ? phaseStartedAt(store, now) : undefined;
+  const unsweptBefore = addSeconds(now, -3600);
+  const boundUids = (target: string) => (uidsByTarget.get(target) ?? []).filter(uid => !conflicts.has(uid));
+  const report: AdminReport = {
+    heat, insights,
+    metrics,
+    stations: demo.stations.map(station => {
+      const stats = stockStats.get(station.id);
+      const uids = boundUids(station.id);
+      return {
+        ...stationToWire(station), boundUids: uids,
+        stockUnknown: station.remaining == null, isOpen: store.data.phase === 'active' && station.isOpenAt(now),
+        recipients: stats?.recipients ?? 0, packsGranted: stats == null ? 0 : stats.packsGranted,
+        lastScan: stats?.lastScan == null ? null : stamp(stats.lastScan),
+        staffBindings: uids.flatMap(uid => {
+          const binder = store.data.stationBinderAudit?.[uid];
+          return binder == null ? [] : [{ uid, ...binder }];
+        }),
+      };
+    }),
+    booths: Array.from(booths.values(), booth => ({ ...booth, boundUids: boundUids(booth.id) })),
+    checkpoints: checkpoints.map(({ number, area, scans, collectedPlayers, uniqueScanners, checkedInScanners, first, last }) => {
+      const lastOpportunity = started == null || (last != null && isBefore(started, last)) ? last : started;
+      return {
+        number, area, scans, collected: collectedPlayers > 0, collectedPlayers, uniqueScanners,
+        boundUids: boundUids(`checkpoint-${number}`),
+        firstScan: first == null ? null : stamp(first),
+        lastScan: last == null ? null : stamp(last),
+        collectionRate: metrics.checkedIn === 0 ? 0 : checkedInScanners / metrics.checkedIn,
+        unswept: store.data.phase === 'active' && lastOpportunity != null && !isBefore(unsweptBefore, lastOpportunity),
+      };
+    }),
+  };
   return {
+    ...report,
     mode: 'test',
     phase: store.data.phase,
-    serverTime: stamp(clock()),
+    eventControls: store.eventControls,
+    agendaSlots: store.data.agendaSlots ?? [],
+    remoteDeliveries: store.data.remoteDeliveries ?? [],
+    serverTime: stamp(now),
     accountMode: 'independent-test-fixtures',
     players: summaries,
-    // Stock is independent per test account, not shared event inventory.
-    stations: demo.stations.map(station => ({
-      ...stationToWire(station),
-      boundUids: uidsByTarget.get(station.id) ?? [],
-      remainingByPlayer: Object.fromEntries(stationsByPlayer.map(([id, stations]) =>
-        [id, stations.find(candidate => candidate.id === station.id)!.remaining])),
-    })),
-    booths: demo.booths.map(boothToWire),
-    checkpoints: checkpoints.map(({ number, area, scans, collectedPlayers, last }) => ({
-      number, area, scans, collected: collectedPlayers > 0, collectedPlayers,
-      boundUids: uidsByTarget.get(`checkpoint-${number}`) ?? [],
-      lastScan: last == null ? null : stamp(last),
-    })),
+    nfcTags: Object.entries(store.sessionMap('nfcTags')).map(([uid, status]) =>
+      ({ uid, status, binding: nfcBindings.get(uid) ?? null })),
     audit: store.data.audit.slice(-200).reverse(),
-    recentLedger: recentLedger.slice(0, 100),
-    metrics,
     parameters: demo.parameters,
   };
 }

@@ -1,0 +1,16 @@
+[
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "org.sitcon.game101010",
+      "sha256_cert_fingerprints": [
+        "B7:30:96:98:6A:E1:1E:57:4D:4F:72:D9:5C:16:07:ED:63:FD:99:63:87:14:F3:BA:57:98:BA:CC:73:76:36:88",
+        "AE:5D:46:7E:D0:02:8C:3A:2E:70:4E:C3:AB:E6:30:BB:92:E1:C4:DC:64:91:AA:E6:B5:DB:1B:FC:6C:B2:89:A0",
+        "C1:32:26:0D:BF:58:28:3A:8F:06:89:F7:A2:94:ED:74:01:D2:84:12:A5:C6:30:70:B6:89:9A:F4:45:E3:AD:0D"
+      ]
+    }
+  }
+]

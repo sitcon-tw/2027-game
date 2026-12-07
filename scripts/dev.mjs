@@ -10,9 +10,10 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const gateway = join(root, 'backend', 'gateway');
 const frontend = join(root, 'frontend');
-const local = join(root, '.sitcon-dev');
+const local = join(root, '.sitcon-dev-login');
 const databaseDir = join(local, 'postgres');
 const passwordFile = join(local, 'postgres-password');
+const jwtSecretFile = join(local, 'player-jwt-secret');
 const host = '127.0.0.1';
 const apiPort = 8787;
 const frontendPort = 4173;
@@ -22,6 +23,7 @@ const user = 'sitcon_dev';
 const platform = `${process.platform}-${process.arch}`;
 const apiUrl = `http://${host}:${apiPort}`;
 const adminUrl = `http://${host}:${frontendPort}`;
+const adminEntry = `${adminUrl}${process.env.NEXT_PUBLIC_ADMIN_BASE_PATH ?? ''}`;
 const active = new Set();
 const shutdown = new AbortController();
 const { promise: interrupted, resolve: interrupt } = Promise.withResolvers();
@@ -104,13 +106,17 @@ async function migrate(client) {
       await client.query(await readFile(join(migrations, name, 'migration.sql'), 'utf8'));
       await client.query('INSERT INTO sitcon_dev_migrations (name) VALUES ($1)', [name]);
     }
-    const document = JSON.stringify({ version: 1, players: {}, audit: [], phase: 'before', parameters: {}, stations: {} });
-    await client.query('INSERT INTO public.sitcon_state (document) VALUES ($1) ON CONFLICT DO NOTHING', [document]);
     await client.query('COMMIT');
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;
   }
+}
+
+async function createSecret(path, encoding) {
+  await writeFile(path, `${randomBytes(32).toString(encoding)}\n`, { flag: 'wx', mode: 0o600 }).catch((error) => {
+    if (error.code !== 'EEXIST') throw error;
+  });
 }
 
 async function boot() {
@@ -126,9 +132,8 @@ async function boot() {
   const { postgres, initdb } = await import(`@embedded-postgres/${platform}`);
   const { default: pg } = await import('pg');
   await mkdir(local, { mode: 0o700, recursive: true });
-  await writeFile(passwordFile, `${randomBytes(32).toString('hex')}\n`, { flag: 'wx', mode: 0o600 }).catch((error) => {
-    if (error.code !== 'EEXIST') throw error;
-  });
+  await createSecret(passwordFile, 'hex');
+  await createSecret(jwtSecretFile, 'base64url');
   const password = (await readFile(passwordFile, 'utf8')).trimEnd();
   const hasCluster = await stat(join(databaseDir, 'PG_VERSION')).then(() => true, (error) => {
     if (error.code === 'ENOENT') return false;
@@ -161,22 +166,24 @@ async function boot() {
   const env = { ...process.env, NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1' };
   delete env.DASHBOARD_ORIGIN;
   delete env.PUBLIC_ORIGIN;
+  delete env.PLAYER_JWT_SECRET_FILE;
   const backend = start('Game API', process.execPath, ['main.ts'], { cwd: gateway, detached: true, env: {
     ...env, PORT: String(apiPort), DASHBOARD_PORT: String(frontendPort), POSTGRES_HOST: host,
     POSTGRES_PORT: String(databasePort), POSTGRES_DATABASE: database, POSTGRES_USER: user,
     POSTGRES_PASSWORD_FILE: passwordFile, POSTGRES_TLS: 'disable',
+    PLAYER_JWT_SECRET_FILE: jwtSecretFile,
   } });
   const admin = start('Admin dashboard', process.execPath, ['server.mjs'], { cwd: frontend, detached: true, env: {
     ...env, PORT: String(frontendPort), BACKEND_URL: apiUrl,
   } });
   const failure = Promise.race([postgresFailure, unexpected(backend, 'Game API'), unexpected(admin, 'Admin dashboard')]);
-  await Promise.race([failure, Promise.all([apiUrl, adminUrl].map((origin) => waitFor(origin, async () => {
+  await Promise.race([failure, Promise.all([apiUrl, adminEntry].map((origin) => waitFor(origin, async () => {
     const response = await fetch(`${origin}/api/health`, { signal: AbortSignal.timeout(1500) }).catch(() => undefined);
     if (!response) return false;
     await response.arrayBuffer();
     return response.ok;
   })))]);
-  console.log(`\nAdmin: ${adminUrl}\nAPI:   ${apiUrl}\n`);
+  console.log(`\nAdmin: ${adminEntry}\nAPI:   ${apiUrl}\n`);
   await failure;
 }
 

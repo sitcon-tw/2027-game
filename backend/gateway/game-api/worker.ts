@@ -63,7 +63,10 @@ async function jsonBody(request: IncomingMessage): Promise<JsonObject> {
 
 function failureFor(error: unknown): ApiError {
   if (error instanceof ApiError) return error;
-  if (error instanceof GameArgumentError) return new ApiError(422, 'invalid_argument', error.localizedMessage);
+  if (error instanceof GameArgumentError) {
+    const message = error.localizedMessage;
+    return new ApiError(422, message.code === 'invalidUid' ? 'invalid_uid' : 'invalid_argument', message);
+  }
   if (error instanceof GameStateError) {
     const message = error.localizedMessage;
     if (message.code === 'operatorPermission' || message.code === 'staffRequired') {
@@ -86,17 +89,46 @@ function json(response: ServerResponse, status: number, value: unknown): void {
   response.end(body);
 }
 
-export function createGameWorker({ persistence, clock = () => new Date(), remoteStationFixtures = false }: {
+export function createGameWorker({
+  persistence, jwtKey, clock = () => new Date(), remoteStationFixtures = false, earlyBirdCodeSha256,
+  scheduleAgenda = false, adminActor = 'local-test-admin',
+}: {
   persistence: Persistence;
+  jwtKey: Uint8Array;
   clock?: () => Date;
   remoteStationFixtures?: boolean;
+  earlyBirdCodeSha256?: string;
+  scheduleAgenda?: boolean;
+  adminActor?: string;
 }): GameWorker {
-  const api = new GameApi(persistence, clock, remoteStationFixtures);
-  const ready = api.initialize();
+  const api = new GameApi(persistence, clock, jwtKey, remoteStationFixtures, earlyBirdCodeSha256, adminActor);
+  let closing = false;
+  let agendaTimer: NodeJS.Timeout | undefined;
+  const tickAgenda = () => {
+    if (closing) return;
+    agendaTimer = setTimeout(async () => {
+      try {
+        await api.processDueAgenda();
+      } catch {
+        console.error('Could not process due agenda rewards');
+      } finally {
+        tickAgenda();
+      }
+    }, 1000).unref();
+  };
+  const ready = api.initialize().then(async () => {
+    try {
+      await api.processDueAgenda();
+    } catch (error) {
+      if (!(error instanceof StorageUnavailable)) throw error;
+      // A failed startup dispatch remains pending for the next tick.
+      console.error('Could not process due agenda rewards at startup');
+    }
+    if (scheduleAgenda) tickAgenda();
+  });
   // Await startup in every handler; a failing load still needs an observer
   // when no request has arrived yet.
   void ready.catch(() => {});
-  let closing = false;
   const server = createServer({ keepAliveTimeout: 10_000 }, (request, response) => {
     void handle(request, response);
   });
@@ -177,6 +209,7 @@ export function createGameWorker({ persistence, clock = () => new Date(), remote
   let drained: Promise<void> | undefined;
   const drain = () => {
     closing = true;
+    clearTimeout(agendaTimer);
     return drained ??= ready.then(() => api.drain(), () => api.drain());
   };
   server.once('close', () => { void drain(); });

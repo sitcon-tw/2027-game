@@ -9,6 +9,7 @@ import type { FastifyInstance } from 'fastify';
 import { ConfigError, loopback, postgresConfig, publicConfig, workerPort } from './config.ts';
 import { createPublicServer, requestWorker } from './public.ts';
 import { createGamePersistence, createStateStore } from './state.ts';
+import { canonicalSecret } from './game-api/player-sessions.ts';
 import { createGameWorker } from './game-api/worker.ts';
 import type { GameWorker } from './game-api/worker.ts';
 
@@ -38,8 +39,19 @@ async function closeListener(app: FastifyInstance) {
   }
 }
 
+async function playerJwtKey(secretFile: string | undefined): Promise<Uint8Array> {
+  if (!secretFile) throw new ConfigError('Set PLAYER_JWT_SECRET_FILE to a signing key file');
+  const secret = await readFile(secretFile, 'utf8').catch(() => {
+    throw new ConfigError('Cannot read PLAYER_JWT_SECRET_FILE');
+  });
+  const value = secret.trim();
+  if (!canonicalSecret(value)) throw new ConfigError('PLAYER_JWT_SECRET_FILE must contain 32 bytes in canonical base64url');
+  return Buffer.from(value, 'base64url');
+}
+
 async function run(env: NodeJS.ProcessEnv) {
   const config = publicConfig(env);
+  const jwtKey = await playerJwtKey(env.PLAYER_JWT_SECRET_FILE);
   const { ADMIN_USERNAME: username, ADMIN_PASSWORD_FILE: passwordFile } = env;
   let adminCredential: string | undefined;
   if (username !== undefined || passwordFile !== undefined || config.dashboardOrigin) {
@@ -68,7 +80,11 @@ async function run(env: NodeJS.ProcessEnv) {
   try {
     await prisma.$connect();
     stopping.signal.throwIfAborted();
-    worker = createGameWorker({ persistence, remoteStationFixtures: env.REMOTE_STATION_FIXTURES === 'true' });
+    worker = createGameWorker({
+      persistence, jwtKey, remoteStationFixtures: env.REMOTE_STATION_FIXTURES === 'true',
+      earlyBirdCodeSha256: env.EARLY_BIRD_CODE_SHA256,
+      scheduleAgenda: true, adminActor: username ?? 'local-test-admin',
+    });
     const listening = once(worker, 'listening');
     worker.listen(workerPort, loopback);
     await listening;
@@ -78,8 +94,7 @@ async function run(env: NodeJS.ProcessEnv) {
     const host = config.dashboardOrigin ? '0.0.0.0' : loopback;
     await api.listen({ host, port: config.port });
     if (ready) {
-      console.log(`SITCON TEST API listening on ${host}:${config.port} ` +
-        '(independent demo fixtures, no production authentication)');
+      console.log(`SITCON API listening on ${host}:${config.port}`);
     }
   } catch {
     if (!stopping.signal.aborted) {

@@ -6,6 +6,7 @@ node_modules/
 .next/
 backend/data/
 /.sitcon-dev/
+/.sitcon-dev-login/
 .env
 .env.*
 !.env.example

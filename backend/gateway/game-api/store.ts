@@ -1,4 +1,8 @@
-import type { EventPhase, GameStorage, StationWire } from '../game/engine.ts';
+import type { BoothConfig, EventControls, EventPhase, GameStorage, StationWire } from '../game/engine.ts';
+import type { BadgeBindingEvidence, GameState } from '../game/state.ts';
+import type { Closeout } from './closeout.ts';
+import type { AgendaSlot, RemoteDelivery } from './grants.ts';
+import type { RoleLabel } from './player-admin.ts';
 
 export interface Persistence {
   load(): Promise<string>;
@@ -10,9 +14,14 @@ export interface Persistence {
 export class StorageUnavailable extends Error {}
 
 type Index<T> = Record<string, T>;
-type Transfer = { hash: string; expiresAt: number; redeemed?: boolean };
-type DeviceSession = { activeHash: string; transfer?: Transfer };
+export type RegistryStatus = 'active' | 'disabled' | 'removed';
+export type Account = {
+  credentialHash: string; status: RegistryStatus; sessionId?: string;
+  canBindStations?: boolean; roleLabels?: readonly RoleLabel[];
+};
 export type BattlePick = [card: number, shown: number, automatic: boolean];
+export type ReciprocalBadges = { senderBadge: BadgeBindingEvidence; recipientBadge: BadgeBindingEvidence };
+export type FriendScanOffer = ReciprocalBadges & { deadline: number };
 export type BattleRound = [BattlePick, BattlePick, outcome: number];
 export type BattleRoom = {
   id: string;
@@ -21,8 +30,10 @@ export type BattleRoom = {
   deadline: number;
   accepted?: boolean;
   waitingReady?: boolean;
+  // Only needed when decoding previously accepted v2 rooms.
   readyA?: boolean;
   readyB?: boolean;
+  badges?: ReciprocalBadges;
   rounds?: BattleRound[];
   pickA?: BattlePick | null;
   pickB?: BattlePick | null;
@@ -30,20 +41,15 @@ export type BattleRoom = {
   peekB?: readonly number[];
 };
 type SessionIndexes = {
-  deviceTokens: Index<string>;
-  deviceSessions: Index<DeviceSession>;
-  incomingFriendOffers: Index<Index<number>>;
-  outgoingFriendOffers: Index<Index<number>>;
+  accounts: Index<Account>;
+  loginCredentials: Index<string>;
+  nfcTags: Index<RegistryStatus>;
+  incomingFriendScans: Index<Index<FriendScanOffer>>;
+  outgoingFriendScans: Index<Index<FriendScanOffer>>;
   attendeeBattleSeats: Index<string>;
   attendeeBattles: Index<BattleRoom>;
 };
-export type PlayerState = {
-  badge: string | null;
-  bindings: Index<string>;
-  ledger: { at: string; reason: string; detail: string }[];
-  checkpoints: Index<string>;
-  scans: Index<{ source: string; kind?: string; message?: { args?: Record<string, unknown> } }>;
-};
+export type PlayerState = GameState;
 type AuditEntry = {
   at: string;
   actor: string;
@@ -51,13 +57,30 @@ type AuditEntry = {
   playerId: unknown;
   detail: string;
 };
+export type ScanAttempt = { at: string; playerId: string; uid: string; throttled: boolean };
 type Document = Partial<SessionIndexes> & {
-  version: 1;
+  version: 2;
   players: Index<PlayerState>;
   audit: AuditEntry[];
   phase: EventPhase;
+  eventStartedAt?: string;
   parameters: Index<number>;
+  eventControls?: EventControls;
+  closeout?: Closeout;
+  playerActivity?: Index<{ lastActionAt?: string; lastAppAt?: string }>;
+  scanAttempts?: ScanAttempt[];
+  agendaSlots?: AgendaSlot[];
+  remoteDeliveries?: RemoteDelivery[];
+  legacyGrantIds?: { agenda: string[]; remote: string[] };
   stations: Index<StationWire>;
+  sharedStationInventory?: boolean;
+  stationBinderAudit?: Index<{ playerId: string; at: string }>;
+  incomingFriendOffers?: unknown;
+  outgoingFriendOffers?: unknown;
+  removedStations?: string[];
+  checkpointConfigs?: Index<string | null>;
+  booths?: Index<BoothConfig>;
+  scanBindingRevisions?: Index<number>;
   bindings: Index<string>;
   bindingConflicts: string[];
 };
@@ -67,6 +90,7 @@ function copyIndex<T>(index: Index<T>): Index<T> {
 }
 
 const emptyIndex = Object.freeze(Object.create(null));
+const defaultEventControls: EventControls = Object.freeze({ battlesOpen: true, shopOpen: true });
 
 async function storageOperation<T>(operation: () => T | Promise<T>): Promise<T> {
   try {
@@ -91,7 +115,7 @@ export class Store {
   async load(): Promise<void> {
     const document = await storageOperation(() => this.#persistence.load());
     const data = JSON.parse(document) as Document;
-    if (data?.version !== 1) throw new Error('Unsupported test server data version');
+    if (data?.version !== 2) throw new Error('Issued login requires a version-2 game database');
     data.bindings = copyIndex(data.bindings ?? emptyIndex);
     data.bindingConflicts ??= [];
     // Preserve legacy fixtures, promoting only unambiguous station bindings.
@@ -105,6 +129,27 @@ export class Store {
       }
     }
     this.data = data;
+  }
+
+  get eventControls() { return this.data.eventControls ?? defaultEventControls; }
+
+  discardLegacyConsent(): void {
+    // Old buttons could create pending consent without reciprocal scan evidence.
+    const data = this.data;
+    if (Object.hasOwn(data, 'incomingFriendOffers') || Object.hasOwn(data, 'outgoingFriendOffers')) {
+      this.changed();
+      delete data.incomingFriendOffers;
+      delete data.outgoingFriendOffers;
+    }
+    const stale = Object.values(this.sessionMap('attendeeBattles')).filter(room => !room.accepted && room.badges == null);
+    if (stale.length === 0) return;
+    const rooms = this.editSessionMap('attendeeBattles');
+    const seats = this.editSessionMap('attendeeBattleSeats');
+    for (const room of stale) {
+      delete rooms[room.id];
+      if (seats[room.a] === room.id) delete seats[room.a];
+      if (seats[room.b] === room.id) delete seats[room.b];
+    }
   }
 
   async ensureAvailable(): Promise<void> {

@@ -1,0 +1,45 @@
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, sans-serif;
+  line-height: 1.65;
+  background: light-dark(#f4f5fd, #141729);
+  color: light-dark(#1a2037, #eef0ff);
+}
+
+body { margin: 0; }
+
+main {
+  box-sizing: border-box;
+  inline-size: min(100%, 42rem);
+  margin-inline: auto;
+  padding: clamp(1rem, 6vw, 3rem);
+  overflow-wrap: anywhere;
+}
+
+.brand { font-weight: 700; }
+
+h1 {
+  font-size: clamp(1.65rem, 1.3rem + 1.75vw, 2.8rem);
+  line-height: 1.2;
+  margin-block: 0 1rem;
+}
+
+li + li { margin-block-start: .7rem; }
+
+.platforms li span { display: block; }
+
+.primary {
+  display: inline-block;
+  padding: .55em 1em;
+  border-radius: 1rem;
+  color: light-dark(#fff, #10213e);
+  background: light-dark(#2c4c91, #b6ccff);
+  font-weight: 650;
+  text-underline-offset: .22em;
+}
+
+.primary:focus-visible {
+  outline: .2rem solid currentColor;
+  outline-color: light-dark(#203a76, #d7e2ff);
+  outline-offset: .25rem;
+}

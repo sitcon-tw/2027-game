@@ -1,12 +1,13 @@
-import { randomInt } from 'node:crypto';
+import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import {
   AccountRole, EventPhase, GameArgumentError, GameEngine, GameMessage, GameStateError, PlayerCard,
   ScannerMode, ScanResult, Station, cardIndex, gameToWire, handCards, hatchToWire, scanToWire,
-  stationFromWire, stationToWire,
+  stationToWire, validBoothUrl,
 } from '../game/engine.ts';
-import type { GameWire } from '../game/engine.ts';
+import type { BoothConfig, GameWire } from '../game/engine.ts';
+import type { RewardNotice, SavedScan, ScanBinding } from '../game/state.ts';
 import { stamp } from '../game/time.ts';
-import { DeviceSessions } from './device-sessions.ts';
+import { PlayerSessions, canonicalSecret, credentialHash, issuedLoginToken } from './player-sessions.ts';
 import { Multiplayer } from './multiplayer.ts';
 import type { MultiplayerWire } from './multiplayer.ts';
 import {
@@ -14,36 +15,56 @@ import {
 } from './protocol.ts';
 import type { JsonObject } from './protocol.ts';
 import { PlayerStorage, Store } from './store.ts';
-import type { Persistence } from './store.ts';
+import type { Persistence, PlayerState, RegistryStatus, ScanAttempt } from './store.ts';
 import { adminSnapshot } from './admin-snapshot.ts';
+import { buildCloseout } from './closeout.ts';
+import { initializeStationInventory } from './station-inventory.ts';
+import { OrganizerGrants } from './grants.ts';
+import { defaultRoleLabels, playerHistory, publicRoles, roleLabel, rosterPlayerIds } from './player-admin.ts';
+import { invalidateOrganizerMetrics } from './organizer-metrics.ts';
 
-const playerRoute = /^\/api\/players\/([a-zA-Z0-9_-]{1,40})\/(state|actions|transfer-code)$/;
+const playerRoute = /^\/api\/players\/([a-zA-Z0-9_-]{1,40})\/(state|actions)$/;
 const playerId = /^[a-zA-Z0-9_-]{1,40}$/;
 const playerActions = {
   bindBadge: true, saveProfile: true, finishTutorial: true, claimEarly: true, scan: true,
-  requestFriend: true, respondFriend: true, simulateReciprocalScan: true, inviteBattle: true,
-  respondBattle: true, readyBattle: true, cancelBattle: true, playCard: true, usePeek: true,
-  tick: true, openPacks: true, buyEgg: true, selectAppearance: true, redeemHint: true, bindStation: true,
+  requestFriend: true, inviteBattle: true, cancelBattle: true, playCard: true, usePeek: true,
+  tick: true, openPacks: true, buyEgg: true, selectAppearance: true, redeemHint: true, bindStation: true, ackRewardNotice: true,
 };
 const playerActionForbidden = new ApiError(403, 'player_action_forbidden', 'apiPlayerActionForbidden');
 const playerNotFound = new ApiError(404, 'player_not_found', 'apiPlayerNotFound');
+const managedPlayerNotFound = new ApiError(404, 'player_not_found', 'playerNotFound');
+const tagNotRegistered = new ApiError(404, 'tag_not_registered', 'tagNotRegistered');
+const registryStatusChanged = new ApiError(409, 'registry_status_changed', 'registryStatusChanged');
+const notCheckedIn = new ApiError(403, 'not_checked_in', 'checkInRequired');
+const tooManyScans = new ApiError(429, 'too_many_scans', 'tooManyScans');
+const scanBindingChanged = new GameStateError(new GameMessage('scanBindingChanged'));
+const scanLimit = 30;
+const scanWindowMs = 60_000;
+const scanTelemetryMs = 6 * scanWindowMs;
 // Only recognized fields enter the audit, never ignored credentials.
 const auditedAdminArgs: Readonly<Record<string, readonly string[]>> = {
   replaceBadge: ['playerId', 'expectedUid', 'uid'],
   adjustInventory: ['playerId', 'resource', 'delta', 'expected', 'reason'],
   phase: ['phase'],
-  agenda: ['slot'],
-  remotePacks: ['playerId', 'deliveryId', 'amount', 'reason'],
+  eventControls: ['battlesOpen', 'shopOpen'],
   photo: ['playerId'],
   boothComplete: ['playerId', 'boothId'],
+  booth: ['boothId', 'name', 'url', 'hasTask'],
+  bindBoothTag: ['boothId', 'uid'],
   role: ['playerId', 'role', 'boothId'],
-  station: ['stationId', 'name', 'packs', 'limit', 'remaining', 'open'],
+  setStationBinder: ['playerId', 'enabled'],
+  setRoleLabel: ['playerId', 'role', 'enabled'],
+  station: ['stationId', 'name', 'packs', 'limit', 'remaining', 'expectedRemaining', 'open', 'opensAt', 'closesAt'],
+  removeStation: ['stationId'],
+  addCheckpoint: ['checkpointNumber', 'area'],
+  removeCheckpoint: ['checkpointNumber'],
   bindStationTag: ['stationId', 'uid'],
   bindCheckpointTag: ['checkpointNumber', 'uid'],
   unbindBadge: ['playerId', 'uid'],
   unbindTag: ['target', 'uid'],
+  setUserStatus: ['playerId', 'status', 'expectedStatus'],
+  setNfcStatus: ['uid', 'status', 'expectedStatus'],
 };
-const zeroAllowed = { missionCoins: true, battleWinCoins: true, battleDrawCoins: true };
 const demoBadgeUids = new Set(Array.from({ length: 18 }, (_, i) => GameEngine.playerUid(i + 1)));
 const nonBadgeUids = new Set([
   ...Array.from({ length: 42 }, (_, i) => GameEngine.checkpointUid(i + 1)),
@@ -52,11 +73,13 @@ const nonBadgeUids = new Set([
 ]);
 
 type Player = [id: string, core: GameEngine];
+type ScanTelemetry = { attempt: ScanAttempt; activity: boolean; at: Date };
 
 const tagUriPrefix = 'https://2027-game.sitcon.party/tag/';
 
 function tagUidField(a: JsonObject): string {
-  const raw = stringField(a, 'uid', 100);
+  const raw = a.uid;
+  if (typeof raw !== 'string' || raw.length > 100) throw new GameArgumentError(new GameMessage('invalidUid'));
   if (!raw.startsWith(tagUriPrefix)) return GameEngine.normalizeUid(raw);
   const uid = raw.slice(tagUriPrefix.length);
   if (uid.length !== 14 || /[^0-9A-F]/.test(uid)) {
@@ -65,28 +88,140 @@ function tagUidField(a: JsonObject): string {
   return uid;
 }
 
+function reservedTag(uid: string): boolean {
+  return uid === GameEngine.selfUid || demoBadgeUids.has(uid) || nonBadgeUids.has(uid);
+}
+// A v2 save may predate the binding fingerprint. Verify the old logical
+// target where the receipt or its existing ledger entry identifies one.
+function legacyScanTarget(receipt: SavedScan, scanId: string, state: PlayerState, actorId: string): string | null | undefined {
+  if (receipt.kind === 'self') return `player:${actorId}`;
+  if (receipt.targetPlayerId != null) return `player:${receipt.targetPlayerId}`;
+  switch (receipt.kind) {
+    case 'unknown':
+    case 'bindStation':
+      return null;
+    case 'checkpoint': {
+      const number = receipt.message?.args?.number;
+      return typeof number === 'number' ? `checkpoint-${number}` : undefined;
+    }
+    case 'booth':
+      return receipt.booth?.id;
+    case 'staffStation':
+      return receipt.station != null && 'id' in receipt.station ? receipt.station.id : undefined;
+    case 'station': {
+      const prefix = `scanId=${scanId} UID=${receipt.source} `;
+      const entry = state.ledger.findLast(log => log.reason === 'scan.station' && log.detail.startsWith(prefix));
+      const station = entry?.args?.station;
+      return typeof station === 'string' ? station : undefined;
+    }
+    default:
+      return undefined;
+  }
+}
+
+function stationTime(a: JsonObject, key: 'opensAt' | 'closesAt'): string | null {
+  const value = a[key];
+  if (value == null) return null;
+  if (typeof value !== 'string' || value.length > 35) throw new GameArgumentError(new GameMessage('invalidStationWindow'));
+  return value;
+}
+
+type ImportResult = { count: number; skipped: number };
+
+function importEntries(list: unknown, header: string, parse: (entry: string) => string | undefined,
+  exists: (entry: string) => boolean) {
+  const invalidSize = () => new GameArgumentError(new GameMessage('invalidImportSize'));
+  if (typeof list !== 'string' || list.length > 64000) throw invalidSize();
+  const entries = new Set<string>();
+  let first = true, rows = 0, skipped = 0;
+  const lines = (list.startsWith('\uFEFF') ? list.slice(1) : list).split('\n');
+  for (const [index, line] of lines.entries()) {
+    const cell = line.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
+    if (!cell) continue;
+    // Neither registry value can contain commas, quotes or newlines.
+    const value = /^"([^"]*)"$/.exec(cell)?.[1] ?? cell;
+    if (first && value.toLowerCase() === header) {
+      first = false;
+      continue;
+    }
+    first = false;
+    if (++rows > 1000) throw invalidSize();
+    const entry = parse(value);
+    if (entry === undefined) throw new GameArgumentError(new GameMessage('invalidImportRow', { row: index + 1 }));
+    if (entries.has(entry) || exists(entry)) skipped++;
+    else entries.add(entry);
+  }
+  if (!rows) throw invalidSize();
+  return { entries, skipped };
+}
+
+function statusChange(args: JsonObject, current: RegistryStatus): RegistryStatus {
+  const { status, expectedStatus } = args;
+  if ((status !== 'active' && status !== 'disabled' && status !== 'removed') ||
+      (expectedStatus !== 'active' && expectedStatus !== 'disabled')) {
+    throw new GameArgumentError(new GameMessage('invalidArgument'));
+  }
+  if (current !== expectedStatus) throw registryStatusChanged;
+  return status;
+}
+
 export class GameApi {
   #store: Store;
   #clock: () => Date;
-  #sessions: DeviceSessions;
+  #sessions: PlayerSessions;
   #multiplayer: Multiplayer;
+  #grants: OrganizerGrants;
+  #adminActor: string;
   #players = new Map<string, GameEngine>();
   #instance = `${Date.now() * 1000}-${randomInt(2 ** 32)}`;
   #tail = Promise.resolve();
   #sequence = 0;
   #remoteStationFixtures: boolean;
+  #earlyBirdDigest: Buffer | null;
+  #scanAttempts = new Map<string, { times: number[]; next: number }>();
 
-  constructor(persistence: Persistence, clock: () => Date, remoteStationFixtures: boolean) {
+  constructor(
+    persistence: Persistence, clock: () => Date, jwtKey: Uint8Array, remoteStationFixtures: boolean,
+    earlyBirdCodeSha256: string | undefined, adminActor: string,
+  ) {
     this.#store = new Store(persistence);
     this.#clock = clock;
     this.#remoteStationFixtures = remoteStationFixtures;
-    this.#sessions = new DeviceSessions(this.#store, clock);
+    this.#adminActor = adminActor;
+    this.#earlyBirdDigest = earlyBirdCodeSha256?.length === 64 && /^[0-9a-f]{64}$/.test(earlyBirdCodeSha256)
+      ? Buffer.from(earlyBirdCodeSha256, 'hex') : null;
+    this.#sessions = new PlayerSessions(this.#store, clock, jwtKey);
     this.#multiplayer = new Multiplayer(this.#store, clock, id => this.#player(id), this.#sessions);
+    this.#grants = new OrganizerGrants(this.#store, id => this.#player(id));
   }
 
   async initialize(): Promise<void> {
     await this.#store.load();
-    await this.#exclusive(() => this.#player('demo'));
+    await this.#exclusive(async () => {
+      this.#store.discardLegacyConsent();
+      initializeStationInventory(this.#store);
+      this.#grants.initialize();
+      await this.#player('demo');
+      if (this.#store.data.phase === EventPhase.ended) {
+        this.#grants.skipUnsent();
+        if (this.#store.data.closeout == null) await this.#freezeEvent(this.#clock());
+      }
+    });
+  }
+
+  async processDueAgenda(): Promise<void> {
+    let at: Date;
+    await this.#exclusive(() => this.#dispatchDueAgenda(at), {
+      when: () => this.#grants.due(at = this.#clock()),
+    });
+  }
+
+  async #dispatchDueAgenda(at: Date) {
+    if (!this.#grants.due(at)) return;
+    for (const room of Object.values(this.#store.sessionMap('attendeeBattles'))) {
+      if (room.accepted && room.deadline <= at.getTime()) await this.#multiplayer.advance(room.a, at);
+    }
+    await this.#grants.processDue(at);
   }
 
   async health(): Promise<{ status: string; mode: string }> {
@@ -100,16 +235,22 @@ export class GameApi {
     this.#players.clear();
   }
 
-  #exclusive<T>(body: () => Promise<T>): Promise<T> {
+  #exclusive<T>(body: () => Promise<T>, options?: {
+    when?: () => boolean;
+    afterRollback?: (error: unknown) => Promise<void> | undefined;
+  }) {
     const result = this.#tail.then(async () => {
+      if (options?.when?.() === false) return;
       try {
         return await this.#store.transaction(body);
       } catch (error) {
         // A failed multi-player transaction invalidates mutated cached cores.
         if (this.#store.rolledBackChanges) {
+          invalidateOrganizerMetrics(this.#store);
           for (const player of this.#players.values()) player.dispose();
           this.#players.clear();
         }
+        await options?.afterRollback?.(error);
         throw error;
       }
     });
@@ -126,14 +267,30 @@ export class GameApi {
     const core = new GameEngine({
       storage: new PlayerStorage(this.#store, id),
       clock: this.#clock,
-      importedNickname: id === 'demo' ? 'OPass 測試會眾' : `測試會眾 ${id}`,
+      playerId: id,
+      importedNickname: `測試會眾 ${id}`,
+      currentStations: () => this.#store.data.stations,
+      eventControls: () => this.#store.eventControls,
+      badgeActive: uid => this.#tagActive(uid),
+      stationBinder: () => this.#store.sessionMap('accounts')[id]?.canBindStations ?? true,
+      publicRoles: () => publicRoles(this.#store.sessionMap('accounts')[id]?.roleLabels),
+      currentAttendee: peer => {
+        if (!this.#sessions.isActive(peer)) return null;
+        const profile = this.#store.data.players[peer];
+        return profile == null ? null : GameEngine.attendeeCard(
+          peer, profile, publicRoles(this.#store.sessionMap('accounts')[peer]?.roleLabels));
+      },
     });
+    core.useBoothConfigs(data.booths);
     try {
       await core.initialize();
       if (fresh) {
-        if (data.phase !== EventPhase.before) await core.setMockPhase(data.phase);
         if (Object.keys(data.parameters).length) await core.configureParameters(data.parameters);
-        for (const station of Object.values(data.stations)) await core.configureStation(stationFromWire(station));
+        if (data.phase !== EventPhase.before) await core.setMockPhase(data.phase);
+        for (const [number, area] of Object.entries(data.checkpointConfigs ?? {})) {
+          if (area === null) await core.removeCheckpoint(Number(number));
+          else await core.configureCheckpoint(Number(number), area);
+        }
       }
       core.useGlobalBindings(data.bindings, { conflicts: new Set(data.bindingConflicts) });
       this.#players.set(id, core);
@@ -144,15 +301,23 @@ export class GameApi {
     }
   }
 
-  async #allPlayers(): Promise<Player[]> {
+  async #allPlayers({ includeRemoved = true } = {}): Promise<Player[]> {
     const players: Player[] = [];
-    for (const id of Object.keys(this.#store.data.players)) players.push([id, await this.#player(id)]);
+    const accounts = this.#store.sessionMap('accounts');
+    for (const id of Object.keys(this.#store.data.players)) {
+      if (includeRemoved || accounts[id]?.status !== 'removed') players.push([id, await this.#player(id)]);
+    }
     return players;
   }
 
   async #playerState(id: string, core: GameEngine, actionResult?: { result: unknown }) {
-    const state: GameWire & { multiplayer?: MultiplayerWire; stationFixtureUids?: Record<string, string> } = gameToWire(core);
-    if (this.#sessions.isEnrolled(id)) {
+    const closeout = this.#store.data.closeout;
+    const state: GameWire & {
+      multiplayer?: MultiplayerWire; stationFixtureUids?: Record<string, string>; rewardNotices?: RewardNotice[];
+    } = gameToWire(core, { rankings: closeout?.rankings, recap: closeout?.recaps[id] ?? null,
+    });
+    if (this.#sessions.isActive(id)) {
+      state.rewardNotices = this.#store.data.players[id].rewardNotices ?? [];
       const { liveBattle, multiplayer } = await this.#multiplayer.snapshot(id, core);
       if (liveBattle != null) state.battle = liveBattle;
       state.multiplayer = multiplayer;
@@ -162,12 +327,7 @@ export class GameApi {
         const stationIds = new Set(core.stations.map(station => station.id));
         const uids: Record<string, string> = Object.create(null);
         for (const [uid, station] of Object.entries(bindings)) {
-          if (stationIds.has(station) && !conflicts.has(uid)) uids[station] ??= uid;
-        }
-        for (let i = 1; i <= 4; i++) {
-          const id = `station-${i}`;
-          const uid = GameEngine.stationUid(i);
-          if (stationIds.has(id) && !conflicts.has(uid)) uids[id] ??= uid;
+          if (stationIds.has(station) && !conflicts.has(uid) && this.#tagActive(uid)) uids[station] ??= uid;
         }
         state.stationFixtureUids = uids;
       }
@@ -182,76 +342,135 @@ export class GameApi {
   }
 
   request(method: string, path: string, body: JsonObject | null, authorization: readonly string[] | undefined) {
-    return this.#exclusive(() => this.#route(method, path, body, authorization));
+    let telemetry: ScanTelemetry | undefined;
+    return this.#exclusive(async () => {
+      const result = await this.#route(method, path, body, authorization, value => { telemetry = value; });
+      if (telemetry != null) this.#saveScanAttempt(telemetry);
+      return result;
+    }, {
+      afterRollback: error => {
+        const value = telemetry;
+        if (value != null && (error instanceof ApiError || error instanceof GameArgumentError ||
+            (error instanceof GameStateError && error.localizedMessage.code !== 'storageFailure'))) {
+          // Count normalized rejections, including 429, without committing any
+          // gameplay or exposing telemetry for invalid authorization/mode.
+          return this.#store.transaction(() => this.#saveScanAttempt(value));
+        }
+      },
+    });
   }
 
-  async #route(method: string, path: string, body: JsonObject | null, authorization: readonly string[] | undefined) {
-    if (path === '/api/admin/state' && method === 'GET') return this.#adminState();
+  async #route(method: string, path: string, body: JsonObject | null, authorization: readonly string[] | undefined,
+    recordScan: (telemetry: ScanTelemetry) => void) {
+    if (path === '/api/admin/state' && method === 'GET') {
+      await this.#dispatchDueAgenda(this.#clock());
+      return this.#adminState();
+    }
     if (path === '/api/admin/actions' && method === 'POST') {
       const action = stringField(body!, 'action', 80);
       const a = args(body!);
-      await this.#adminAction(action, a);
-      const auditArgs = action === 'parameters' ? a : Object.fromEntries(
+      if (action === 'playerHistory') {
+        const id = stringField(a, 'playerId', 40);
+        if (!Object.hasOwn(this.#store.sessionMap('accounts'), id)) throw managedPlayerNotFound;
+        return { playerHistory: playerHistory(id, this.#store.data.players[id]?.ledger ?? [], a) };
+      }
+      const at = this.#clock();
+      if (action === 'importRoleRoster') {
+        const role = roleLabel(a.role);
+        const roster = rosterPlayerIds(a.list);
+        const accounts = this.#store.sessionMap('accounts');
+        const unmatched: string[] = [];
+        const changed: string[] = [];
+        for (const id of roster) {
+          if (!Object.hasOwn(accounts, id)) unmatched.push(id);
+          else if (!(accounts[id].roleLabels ?? defaultRoleLabels).includes(role)) changed.push(id);
+        }
+        if (changed.length) {
+          const editable = this.#store.editSessionMap('accounts');
+          for (const id of changed) {
+            const account = accounts[id];
+            editable[id] = { ...account, roleLabels: [...(account.roleLabels ?? defaultRoleLabels), role] };
+          }
+          this.#auditAdmin(action, { role, source: 'roster', playerIds: changed, unmatchedCount: unmatched.length }, at);
+        }
+        const matched = roster.size - unmatched.length;
+        return { ...await this.#adminState(),
+          rosterImport: { role, matched, added: changed.length, unchanged: matched - changed.length, unmatched } };
+      }
+      const grant = await this.#grants.adminAction(action, a, at, this.#adminActor);
+      if (grant != null) {
+        const { audit, ...transient } = grant;
+        if (audit != null) this.#auditAdmin(action, audit, at);
+        if (action === 'scheduleAgenda' || action === 'confirmAgenda') await this.#dispatchDueAgenda(at);
+        return { ...await this.#adminState(), ...transient };
+      }
+      const result = await this.#adminAction(action, a);
+      if (result === false) return this.#adminState();
+      if (result?.count === 0) return { ...await this.#adminState(), importResult: result };
+      const auditArgs: JsonObject = result ?? (action === 'parameters' ? a : Object.fromEntries(
         auditedAdminArgs[action].filter(key => Object.hasOwn(a, key)).map(key => [key, a[key]]),
-      );
-      this.#store.data.audit.push({
-        at: stamp(this.#clock()),
-        actor: 'local-test-admin',
-        action,
-        playerId: auditArgs.playerId ?? 'all',
-        detail: JSON.stringify(auditArgs),
-      });
-      this.#store.changed();
-      return this.#adminState();
+      ));
+      if (action === 'setRoleLabel') auditArgs.source = 'manual';
+      this.#auditAdmin(action, auditArgs, at);
+      const snapshot = await this.#adminState();
+      return result ? { ...snapshot, importResult: result } : snapshot;
     }
-    if (path === '/api/session/enroll' || path === '/api/session/transfer') {
+    if (path === '/api/session/login' || path === '/api/session/logout') {
       if (method !== 'POST') throw wrongMethod;
-      const token = DeviceSessions.tokenHash(authorization);
-      if (path === '/api/session/transfer') return { playerId: this.#sessions.transfer(body!.code, token) };
       requireEmptyBody(body!);
-      const existing = this.#sessions.playerFor(token);
-      if (existing != null) return { playerId: existing };
-      const id = this.#sessions.enroll(token);
-      await this.#player(id);
-      return { playerId: id };
+      if (path === '/api/session/login') return this.#sessions.login(authorization);
+      await this.#sessions.logout(authorization);
+      return {};
     }
     const match = playerRoute.exec(path);
     if (!match) throw notFound;
     const [, id, endpoint] = match;
     if (method !== (endpoint === 'state' ? 'GET' : 'POST')) throw wrongMethod;
-    if (endpoint === 'transfer-code') {
-      requireEmptyBody(body!);
-      return { code: this.#sessions.issueTransfer(id, DeviceSessions.tokenHash(authorization)) };
-    }
-    this.#sessions.requirePlayer(id, DeviceSessions.tokenHash(authorization));
+    await this.#sessions.requirePlayer(id, authorization);
     // Reject admin attempts before loading/creating player accounts.
     const action = body == null ? null : stringField(body, 'action', 80);
     if (action != null && !Object.hasOwn(playerActions, action)) throw playerActionForbidden;
     const core = await this.#player(id);
-    await this.#multiplayer.advance(id);
-    await core.tick();
-    if (action == null) return this.#playerState(id, core);
-    const result = await this.#playerAction(id, core, action, args(body!));
+    if (action !== 'scan') await this.#multiplayer.advance(id);
+    if (action == null) {
+      const minute = Math.floor(this.#clock().getTime() / 60_000) * 60_000;
+      this.#markActivity(id, 'lastAppAt', new Date(minute));
+      return this.#playerState(id, core);
+    }
+    const result = await this.#playerAction(id, core, action, args(body!), recordScan);
     return this.#playerState(id, core, { result });
   }
 
-  async #playerAction(actor: string, core: GameEngine, action: string, a: JsonObject): Promise<unknown> {
+  async #playerAction(actor: string, core: GameEngine, action: string, a: JsonObject,
+    recordScan: (telemetry: ScanTelemetry) => void): Promise<unknown> {
     switch (action) {
-      case 'bindBadge':
-        await core.bindBadge(this.#availableBadgeUid(actor, a));
-        break;
+      case 'bindBadge': {
+        const binding = await core.bindBadge(this.#availableBadgeUid(actor, a));
+        if (binding.created) this.#bumpTagBindings(binding.uid);
+        return { ...binding, playerId: actor, boundAt: binding.boundAt == null ? null : stamp(binding.boundAt) };
+      }
       case 'saveProfile': {
         const tags = a.tags;
         if (!Array.isArray(tags) || tags.length > 9 || tags.some(t => typeof t !== 'string')) {
           throw new GameArgumentError(new GameMessage('invalidTagList'));
         }
-        await core.saveProfile(tags, stringField(a, 'contact', 1000, true), { nickname: optionalString(a, 'nickname', 120) });
+        const edited = await core.saveProfile(tags, stringField(a, 'contact', 1000, true), { nickname: optionalString(a, 'nickname', 120) });
+        if (edited && core.phase === EventPhase.active) {
+          const at = this.#clock();
+          for (const friend of core.friends) await (await this.#player(friend.id)).refreshMissions(at);
+        }
         break;
       }
       case 'finishTutorial':
         await core.finishTutorial();
         break;
       case 'claimEarly':
+        if (core.earlyClaimed) break;
+        if (this.#earlyBirdDigest == null) throw new GameStateError(new GameMessage('earlyClaimUnavailable'));
+        if (typeof a.code !== 'string' || a.code.length !== 32 || !/^[A-Za-z0-9_-]{32}$/.test(a.code) ||
+            !timingSafeEqual(this.#earlyBirdDigest, createHash('sha256').update(a.code).digest())) {
+          throw new GameArgumentError(new GameMessage('earlyCodeInvalid'));
+        }
         await core.claimEarly();
         break;
       case 'scan': {
@@ -259,60 +478,48 @@ export class GameApi {
         if (mode !== ScannerMode.user && mode !== ScannerMode.staff && mode !== ScannerMode.booth) {
           throw new GameArgumentError(new GameMessage('invalidScannerMode'));
         }
-        return scanToWire(await this.#scan(actor, core, tagUidField(a), stringField(a, 'scanId', 160), mode));
+        return scanToWire(await this.#scan(actor, core, tagUidField(a), stringField(a, 'scanId', 160), mode, recordScan));
       }
       case 'requestFriend': {
-        const peer = stringField(a, 'playerId', 100);
-        if (DeviceSessions.reservedId(peer)) await this.#multiplayer.requestFriend(actor, core, peer);
-        else await core.requestFriend(peer);
+        const at = await this.#multiplayer.requestFriend(actor, core, stringField(a, 'playerId', 100));
+        if (at != null) this.#markActivity(actor, 'lastActionAt', at);
         break;
       }
-      case 'respondFriend':
-        await this.#multiplayer.respondFriend(actor, core, stringField(a, 'playerId', 40), booleanField(a, 'accept'));
-        break;
-      case 'simulateReciprocalScan':
-        await core.simulateReciprocalScan(stringField(a, 'playerId', 100));
-        break;
-      case 'inviteBattle': {
-        const peer = stringField(a, 'playerId', 100);
-        if (DeviceSessions.reservedId(peer)) await this.#multiplayer.invite(actor, core, peer);
-        else {
-          if (this.#multiplayer.roomFor(actor)) throw new GameStateError(new GameMessage('battleBusy'));
-          await core.inviteBattle(peer);
-        }
-        break;
-      }
-      case 'respondBattle':
-        await this.#multiplayer.respond(actor, core, stringField(a, 'battleId', 100), booleanField(a, 'accept'));
-        break;
-      case 'readyBattle':
-        this.#multiplayer.ready(actor, stringField(a, 'battleId', 100), integerField(a, 'round', 0, 2));
+      case 'inviteBattle':
+        await this.#multiplayer.invite(actor, core, stringField(a, 'playerId', 100));
         break;
       case 'cancelBattle':
-        if (Object.hasOwn(a, 'battleId') || this.#multiplayer.roomFor(actor)) {
-          this.#multiplayer.cancel(actor, stringField(a, 'battleId', 100));
-        } else await core.cancelBattle();
+        await this.#multiplayer.cancel(actor, core, stringField(a, 'battleId', 100));
         break;
       case 'playCard': {
         const card = handCards[integerField(a, 'card', 0, 3)];
         const asCard = a.asCard == null ? null : handCards[integerField(a, 'asCard', 0, 3)];
-        if (Object.hasOwn(a, 'battleId') || this.#multiplayer.roomFor(actor)) {
-          await this.#multiplayer.play(actor, core, stringField(a, 'battleId', 100), integerField(a, 'round', 0, 2), card, asCard);
-        } else await core.playCard(card, { asCard });
+        const at = await this.#multiplayer.play(actor, core, stringField(a, 'battleId', 100), integerField(a, 'round', 0, 2), card, asCard);
+        if (at != null) this.#markActivity(actor, 'lastActionAt', at);
         break;
       }
       case 'usePeek':
-        if (Object.hasOwn(a, 'battleId') || this.#multiplayer.roomFor(actor)) {
-          await this.#multiplayer.peek(actor, core, stringField(a, 'battleId', 100), integerField(a, 'round', 0, 2));
-        } else await core.usePeek();
+        await this.#multiplayer.peek(actor, core, stringField(a, 'battleId', 100), integerField(a, 'round', 0, 2));
         break;
       case 'tick':
-        await core.tick();
         break;
-      case 'openPacks':
-        return (await core.openPacks({ all: Object.hasOwn(a, 'all') ? booleanField(a, 'all') : false })).map(cardIndex);
-      case 'buyEgg':
-        return hatchToWire(await core.buyEgg({ series: a.series == null ? null : integerField(a, 'series', 0, 5) }));
+      case 'openPacks': {
+        const requestId = a.requestId;
+        if (typeof requestId !== 'string') throw new GameArgumentError(new GameMessage('packOpenIdRequired'));
+        const all = Object.hasOwn(a, 'all') ? booleanField(a, 'all') : false;
+        const replay = Object.hasOwn(this.#store.data.players[actor].packOpens ?? {}, requestId);
+        const result = await core.openPacks({ requestId, all });
+        if (!replay) this.#markActivity(actor, 'lastActionAt', this.#clock());
+        return result.map(cardIndex);
+      }
+      case 'buyEgg': {
+        const hatch = await core.buyEgg({ series: a.series == null ? null : integerField(a, 'series', 0, 5) });
+        this.#markActivity(actor, 'lastActionAt', this.#clock());
+        return hatchToWire(hatch);
+      }
+      case 'ackRewardNotice':
+        await core.ackRewardNotice(stringField(a, 'id', 127));
+        break;
       case 'selectAppearance':
         await core.selectAppearance(a.planet == null ? null : integerField(a, 'planet', 0, 41), integerField(a, 'style', -1, 5));
         break;
@@ -320,12 +527,17 @@ export class GameApi {
         return (await core.redeemHint()).toJson();
       case 'bindStation': {
         if (core.role !== AccountRole.staff) throw new GameStateError(new GameMessage('staffRequired'));
+        if (!core.canBindStations) throw new GameStateError(new GameMessage('stationBinderRequired'));
         const uid = tagUidField(a);
+        this.#requireActiveTag(uid);
         const data = this.#store.data;
         if (Object.values(data.players).some(p => p.badge === uid)) throw new GameStateError(new GameMessage('uidReserved'));
         const stationId = stringField(a, 'stationId', 48);
-        await core.bindStation(uid, stationId);
-        this.#saveTagBinding(uid, stationId);
+        const boundAt = this.#clock();
+        await core.bindStation(uid, stationId, boundAt);
+        const at = stamp(boundAt);
+        this.#saveTagBinding(uid, stationId, { playerId: actor, at });
+        data.audit.push({ at, actor, playerId: actor, action: 'bindStation', detail: JSON.stringify({ stationId, uid }) });
         break;
       }
       default:
@@ -334,75 +546,210 @@ export class GameApi {
     return null;
   }
 
-  #saveTagBinding(uid: string, target: string | null) {
+  #bumpTagBindings(...uids: (string | null)[]) {
+    const data = this.#store.data;
+    const revisions = { ...data.scanBindingRevisions };
+    for (const uid of uids) if (uid != null) revisions[uid] = (revisions[uid] ?? 0) + 1;
+    data.scanBindingRevisions = revisions;
+    this.#store.changed();
+  }
+
+  #saveTagBinding(uid: string, target: string | null, binder?: { playerId: string; at: string }) {
     const data = this.#store.data;
     if (target === null) delete data.bindings[uid];
     else data.bindings[uid] = target;
-    this.#store.changed();
+    if (binder != null) data.stationBinderAudit = { ...data.stationBinderAudit, [uid]: binder };
+    else if (data.stationBinderAudit?.[uid] != null) {
+      const { [uid]: _, ...rest } = data.stationBinderAudit;
+      data.stationBinderAudit = rest;
+    }
+    this.#bumpTagBindings(uid);
     const conflicts = new Set(data.bindingConflicts);
     for (const player of this.#players.values()) player.useGlobalBindings(data.bindings, { conflicts });
   }
 
-  async #scan(actorId: string, actor: GameEngine, normalized: string, scanId: string, mode: ScannerMode): Promise<ScanResult> {
-    const prior = actor.replayScan(normalized, scanId, mode);
-    if (prior != null) return prior;
+  #tagActive(uid: string): boolean {
+    return this.#store.sessionMap('nfcTags')[uid] === 'active';
+  }
+
+  #requireActiveTag(uid: string): void {
+    const status = this.#store.sessionMap('nfcTags')[uid];
+    if (status !== 'active') throw new GameStateError(new GameMessage(status === undefined ? 'tagNotRegistered' : 'tagDisabled'));
+  }
+
+  async #forgetTagBinding(uid: string): Promise<void> {
+    for (const [id, state] of Object.entries(this.#store.data.players)) {
+      if (Object.hasOwn(state.bindings, uid)) await (await this.#player(id)).forgetLocalTagBinding(uid);
+    }
+    this.#saveTagBinding(uid, null);
+  }
+
+  #auditAdmin(action: string, detail: JsonObject, at: Date) {
+    this.#store.data.audit.push({
+      at: stamp(at), actor: this.#adminActor, action, playerId: detail.playerId ?? 'all', detail: JSON.stringify(detail),
+    });
+    this.#store.changed();
+  }
+
+  #markActivity(id: string, key: 'lastActionAt' | 'lastAppAt', at: Date) {
+    const data = this.#store.data;
+    const current = data.playerActivity?.[id];
+    if (current?.[key] != null && Date.parse(current[key]) >= at.getTime()) return;
+    data.playerActivity = { ...data.playerActivity, [id]: { ...current, [key]: stamp(at) } };
+    this.#store.changed();
+  }
+
+  #saveScanAttempt({ attempt, activity, at }: ScanTelemetry) {
+    const data = this.#store.data;
+    const cutoff = at.getTime() - scanTelemetryMs;
+    const first = data.scanAttempts?.findIndex(entry => Date.parse(entry.at) > cutoff) ?? -1;
+    const attempts = first === -1 ? [] : data.scanAttempts!.slice(first);
+    attempts.push(attempt);
+    data.scanAttempts = attempts;
+    this.#store.changed();
+    if (activity) this.#markActivity(attempt.playerId, 'lastActionAt', at);
+  }
+
+  #countScan(actorId: string, scannedAt: Date) {
+    let attempts = this.#scanAttempts.get(actorId);
+    if (attempts == null) {
+      attempts = { times: [], next: 0 };
+      this.#scanAttempts.set(actorId, attempts);
+    }
+    // Keeping the last 30 attempts (including throttled ones) suffices to
+    // decide whether this new attempt exceeds the rolling limit.
+    const now = scannedAt.getTime();
+    const limited = attempts.times.length === scanLimit && attempts.times[attempts.next] > now - scanWindowMs;
+    attempts.times[attempts.next] = now;
+    attempts.next = (attempts.next + 1) % scanLimit;
+    return limited;
+  }
+
+  async #scan(actorId: string, actor: GameEngine, normalized: string, scanId: string, mode: ScannerMode,
+    recordScan: (telemetry: ScanTelemetry) => void): Promise<ScanResult> {
+    actor.requireScannerMode(mode);
+    const { players, bindings, bindingConflicts, scanBindingRevisions } = this.#store.data;
+    const state = players[actorId];
+    const receipt = Object.hasOwn(state.scans, scanId) ? state.scans[scanId] : undefined;
+    const exact = receipt != null && receipt.source === normalized && (receipt.mode ?? ScannerMode.user) === mode;
+    const scannedAt = this.#clock();
     const playerScan = mode === ScannerMode.user;
-    if (playerScan && (!actor.checkedIn || actor.badgeUid === normalized)) return actor.scan(normalized, scanId, { mode });
-    const { players, bindings, bindingConflicts } = this.#store.data;
+    if (!exact) {
+      const throttled = this.#countScan(actorId, scannedAt);
+      recordScan({
+        attempt: { at: stamp(scannedAt), playerId: actorId, uid: normalized, throttled },
+        activity: playerScan && actor.checkedIn && receipt == null && !throttled, at: scannedAt,
+      });
+      if (throttled) throw tooManyScans;
+    }
+    if (playerScan && !actor.checkedIn) throw notCheckedIn;
+    if (receipt != null && !exact) throw new GameStateError(new GameMessage('scanIdConflict'));
+    this.#requireActiveTag(normalized);
+
     let targetId: string | undefined;
-    for (const [id, player] of Object.entries(players)) {
-      if (player.badge !== normalized) continue;
-      if (targetId !== undefined) throw new GameStateError(new GameMessage('ambiguousBadge'));
+    const tagTarget = bindings[normalized];
+    for (const id in players) {
+      if (players[id].badge !== normalized) continue;
+      if (targetId !== undefined || tagTarget !== undefined) throw new GameStateError(new GameMessage('ambiguousBadge'));
       targetId = id;
     }
-    if (!playerScan && (targetId === actorId || (targetId === undefined && normalized === GameEngine.selfUid))) {
-      throw new GameStateError(new GameMessage('operatorSelfScan'));
+    if (bindingConflicts.includes(normalized)) {
+      throw new GameStateError(new GameMessage(targetId == null ? 'ambiguousTag' : 'ambiguousBadge'));
     }
-    if (targetId === undefined) {
-      if (mode === ScannerMode.booth || (!playerScan && demoBadgeUids.has(normalized))) {
-        throw new GameStateError(new GameMessage('attendeeBadgeRequired'));
+    const binding: ScanBinding = {
+      target: targetId != null ? `player:${targetId}` : tagTarget ?? null,
+      revision: scanBindingRevisions?.[normalized] ?? 0,
+    };
+    if (receipt != null) {
+      const previousPlayer = receipt.targetPlayerId;
+      if ((targetId != null && !this.#sessions.isActive(targetId)) ||
+          (previousPlayer != null && PlayerSessions.reservedId(previousPlayer) && !this.#sessions.isActive(previousPlayer))) {
+        throw new GameStateError(new GameMessage('playerNotFound'));
       }
-      return actor.scan(normalized, scanId, { mode });
+      const previousBinding = receipt.binding;
+      if (previousBinding != null) {
+        if (previousBinding.target !== binding.target || previousBinding.revision !== binding.revision) throw scanBindingChanged;
+      } else {
+        const previousTarget = legacyScanTarget(receipt, scanId, state, actorId);
+        const legacyCheckpointInspection = receipt.kind === 'operatorTag' && binding.target?.startsWith('checkpoint-');
+        if (binding.revision !== 0 || (previousTarget !== binding.target && !legacyCheckpointInspection)) throw scanBindingChanged;
+      }
+      const prior = actor.replayScan(normalized, scanId, mode)!;
+      if (prior.booth != null) {
+        const current = actor.booths.find(booth => booth.id === prior.booth!.id);
+        if (current == null) throw scanBindingChanged;
+        if (!validBoothUrl(current.url)) throw new GameStateError(new GameMessage('invalidBoothUrl'));
+        if (prior.booth.url !== current.url) throw scanBindingChanged;
+      }
+      // Older operator receipts may have saved contacts. A receipt cannot
+      // restore that disclosure or bypass current friend authorization.
+      if (prior.player?.contact && prior.kind !== 'self' &&
+          (!playerScan || !actor.hasFriend(prior.player.id))) {
+        return new ScanResult(prior.kind, prior.message, {
+          ...prior, player: new PlayerCard({ ...prior.player, contact: '' }),
+        });
+      }
+      return prior;
     }
-    // Legacy badge collisions with station/checkpoint tags fail closed.
-    if (Object.hasOwn(bindings, normalized) || bindingConflicts.includes(normalized) || nonBadgeUids.has(normalized)) {
-      throw new GameStateError(new GameMessage('ambiguousBadge'));
+    await this.#multiplayer.advance(actorId, scannedAt);
+    if (targetId === actorId && !playerScan) throw new GameStateError(new GameMessage('operatorSelfScan'));
+    if (targetId == null || targetId === actorId) {
+      const result = await actor.scan(normalized, scanId, { mode, binding, at: scannedAt });
+      const claim = result.station;
+      if (tagTarget != null && claim != null && 'result' in claim && claim.result === 'claimed') {
+        const data = this.#store.data;
+        const stock = data.stations[tagTarget];
+        data.stations[tagTarget] = { ...stock, remaining: stock.remaining! - claim.packs };
+        this.#store.changed();
+      }
+      return result;
     }
-    if (playerScan && !this.#sessions.isEnrolled(targetId)) return actor.scan(normalized, scanId, { mode });
+    if (!this.#sessions.isActive(targetId)) throw new GameStateError(new GameMessage('playerNotFound'));
     const target = await this.#player(targetId);
-    if (playerScan && !target.checkedIn) return actor.scan(normalized, scanId, { mode });
-    const profile = target.me;
-    const player = playerScan ? Multiplayer.publicCard(targetId, target) : new PlayerCard({
-      id: targetId,
-      name: profile.name,
-      tags: profile.tags,
-      contact: profile.contact,
-      planet: profile.planet,
-      style: profile.style,
-      roles: profile.roles,
-    });
-    const fields = { uid: normalized, player, targetPlayerId: targetId };
-    let result: ScanResult;
-    if (playerScan) result = new ScanResult('attendee', new GameMessage('scan.player'), fields);
-    else if (mode === ScannerMode.staff) result = new ScanResult('staffPlayer', new GameMessage('staffIdentity'), fields);
-    else {
-      const id = actor.boothId!;
-      const repeated = await target.completeBoothTask(id);
-      result = new ScanResult('boothComplete', new GameMessage(repeated ? 'boothAlreadyComplete' : 'boothTaskComplete'), {
-        ...fields, booth: target.booths.find(b => b.id === id)!, repeated,
-      });
+    if (playerScan && !target.checkedIn) {
+      return actor.recordResolvedScan(normalized, scanId, mode,
+        new ScanResult('unknown', new GameMessage('scan.unknown'), { uid: normalized, scannedAt }), binding);
     }
-    return actor.recordResolvedScan(normalized, scanId, mode, result);
+    const fields = { uid: normalized, scannedAt, targetPlayerId: targetId };
+    let result: ScanResult;
+    if (playerScan) {
+      await this.#multiplayer.advance(targetId, scannedAt);
+      await actor.recordAttendeeScan(targetId, normalized, scannedAt, binding.revision);
+      await this.#multiplayer.friendFromScan(actor, target, scannedAt);
+      const joinedBattleId = await this.#multiplayer.acceptBattleFromScan(actor, target, scannedAt);
+      const friendStatus = this.#multiplayer.friendStatus(actorId, actor, targetId, scannedAt);
+      const player = friendStatus === 'friends' ? target.me : Multiplayer.publicCard(target);
+      const missionProgress = friendStatus === 'friends' ? [] : actor.missions
+        .filter(mission => mission.completedAt == null && player.tags.includes(mission.tag))
+        .map(mission => ({ tag: mission.tag, current: mission.progress, target: mission.target }));
+      result = new ScanResult('attendee', new GameMessage('scan.player'), {
+        ...fields, player, missionProgress, friendStatus,
+        battle: this.#multiplayer.scanBattle(actorId, actor, targetId, target, scannedAt, joinedBattleId),
+      });
+    } else {
+      const player = Multiplayer.publicCard(target);
+      if (mode === ScannerMode.staff) {
+        result = new ScanResult('staffPlayer', new GameMessage('staffIdentity'), { ...fields, player });
+      } else {
+        const { booth, repeated, message } = await target.completeBoothTask(actor.boothId!, scannedAt);
+        result = new ScanResult('boothComplete', message, { ...fields, player, booth, repeated });
+      }
+    }
+    return actor.recordResolvedScan(normalized, scanId, mode, result, binding);
   }
 
   async #target(a: JsonObject): Promise<Player> {
     const id = stringField(a, 'playerId', 40);
-    if (id === 'all' || !Object.hasOwn(this.#store.data.players, id)) throw playerNotFound;
+    const account = this.#store.sessionMap('accounts')[id];
+    if (account == null || account.status === 'removed') {
+      throw playerNotFound;
+    }
     return [id, await this.#player(id)];
   }
 
   #availableBadgeUid(id: string, a: JsonObject): string {
     const uid = tagUidField(a);
+    this.#requireActiveTag(uid);
     const { players, bindings, bindingConflicts } = this.#store.data;
     if (Object.hasOwn(bindings, uid) || bindingConflicts.includes(uid)) throw new GameStateError(new GameMessage('notBadge'));
     if (Object.entries(players).some(([playerId, player]) => playerId !== id && player.badge === uid)) {
@@ -411,13 +758,83 @@ export class GameApi {
     return uid;
   }
 
-  async #adminAction(action: string, a: JsonObject): Promise<void> {
+  async #adminAction(action: string, a: JsonObject): Promise<ImportResult | false | void> {
     const data = this.#store.data;
     switch (action) {
+      case 'importUsers': {
+        const credentials = this.#store.sessionMap('loginCredentials');
+        const { entries, skipped } = importEntries(a.list, 'token', token => {
+          if (issuedLoginToken(token)) return credentialHash(token);
+          if (canonicalSecret(token)) {
+            const hash = credentialHash(token);
+            if (Object.hasOwn(credentials, hash)) return hash;
+          }
+        }, hash => Object.hasOwn(credentials, hash));
+        if (!entries.size) return { count: 0, skipped };
+        const accounts = this.#store.editSessionMap('accounts');
+        const index = this.#store.editSessionMap('loginCredentials');
+        for (const hash of entries) {
+          let id: string;
+          do {
+            id = `p-${randomBytes(16).toString('hex')}`;
+          } while (Object.hasOwn(accounts, id) || Object.hasOwn(data.players, id));
+          accounts[id] = { credentialHash: hash, status: 'active', canBindStations: false };
+          index[hash] = id;
+          await this.#player(id);
+        }
+        return { count: entries.size, skipped };
+      }
+      case 'importNfcTags': {
+        const tags = this.#store.sessionMap('nfcTags');
+        const { entries, skipped } = importEntries(a.list, 'uid',
+          uid => /^[0-9A-F]{14}$/.test(uid) && !reservedTag(uid) ? uid : undefined, uid => Object.hasOwn(tags, uid));
+        if (!entries.size) return { count: 0, skipped };
+        const index = this.#store.editSessionMap('nfcTags');
+        for (const uid of entries) index[uid] = 'active';
+        return { count: entries.size, skipped };
+      }
+      case 'setUserStatus': {
+        const id = stringField(a, 'playerId', 40);
+        const accounts = this.#store.sessionMap('accounts');
+        if (!Object.hasOwn(accounts, id)) throw managedPlayerNotFound;
+        const account = accounts[id];
+        const status = statusChange(a, account.status);
+        if (status === account.status) return false;
+        const { sessionId: _, ...saved } = account;
+        this.#store.editSessionMap('accounts')[id] = { ...saved, status };
+        if (status !== 'active') this.#multiplayer.deactivate(id);
+        if (status === 'removed') {
+          const core = await this.#player(id);
+          if (core.badgeUid != null) {
+            this.#bumpTagBindings(core.badgeUid);
+            await core.removeBadge();
+          }
+        }
+        break;
+      }
+      case 'setNfcStatus': {
+        const uid = tagUidField(a);
+        const current = this.#store.sessionMap('nfcTags')[uid];
+        if (current === undefined) throw tagNotRegistered;
+        const status = statusChange(a, current);
+        if (status === current) return false;
+        this.#store.editSessionMap('nfcTags')[uid] = status;
+        if (status === 'disabled' && Object.values(data.players).some(state => state.badge === uid)) this.#bumpTagBindings(uid);
+        if (status === 'removed') {
+          for (const [id, state] of Object.entries(data.players)) {
+            if (state.badge === uid) await (await this.#player(id)).removeBadge();
+          }
+          const conflict = data.bindingConflicts.indexOf(uid);
+          if (conflict !== -1) data.bindingConflicts.splice(conflict, 1);
+          await this.#forgetTagBinding(uid);
+        }
+        break;
+      }
       case 'unbindBadge': {
         const [, player] = await this.#target(a);
         const uid = tagUidField(a);
         if (player.badgeUid !== uid) throw new GameStateError(new GameMessage('badgeBindingChanged'));
+        this.#bumpTagBindings(uid);
         await player.removeBadge();
         break;
       }
@@ -427,17 +844,20 @@ export class GameApi {
         if (data.bindings[uid] !== target || data.bindingConflicts.includes(uid)) {
           throw new GameStateError(new GameMessage('tagBindingChanged'));
         }
-        for (const [id, state] of Object.entries(data.players)) {
-          if (Object.hasOwn(state.bindings, uid)) await (await this.#player(id)).forgetLocalTagBinding(uid);
-        }
-        this.#saveTagBinding(uid, null);
+        await this.#forgetTagBinding(uid);
         break;
       }
       case 'replaceBadge': {
         const [id, target] = await this.#target(a);
         const expected = stringField(a, 'expectedUid', 14, true);
         if ((target.badgeUid ?? '') !== expected) throw new GameStateError(new GameMessage('badgeBindingChanged'));
-        await target.replaceBadge(this.#availableBadgeUid(id, a));
+        const uid = this.#availableBadgeUid(id, a);
+        await target.replaceBadge(uid);
+        if (uid !== expected) {
+          const tags = this.#store.sessionMap('nfcTags');
+          if (expected && tags[expected] === 'active') this.#store.editSessionMap('nfcTags')[expected] = 'disabled';
+          this.#bumpTagBindings(expected || null, uid);
+        }
         break;
       }
       case 'adjustInventory': {
@@ -455,33 +875,69 @@ export class GameApi {
         });
         break;
       }
+      case 'setRoleLabel': {
+        const id = stringField(a, 'playerId', 40);
+        const role = roleLabel(a.role);
+        const enabled = booleanField(a, 'enabled');
+        const accounts = this.#store.sessionMap('accounts');
+        if (!Object.hasOwn(accounts, id)) throw managedPlayerNotFound;
+        const account = accounts[id];
+        const labels = account.roleLabels ?? defaultRoleLabels;
+        if (labels.includes(role) === enabled) return false;
+        this.#store.editSessionMap('accounts')[id] = { ...account,
+          roleLabels: enabled ? [...labels, role] : labels.filter(label => label !== role) };
+        break;
+      }
       case 'phase': {
         const phase = stringField(a, 'phase', 10);
         if (phase !== EventPhase.before && phase !== EventPhase.active && phase !== EventPhase.ended) {
           throw new GameArgumentError(new GameMessage('invalidPhase'));
         }
-        for (const [, core] of await this.#allPlayers()) await core.setMockPhase(phase);
-        data.phase = phase;
+        if (phase === data.phase) return false;
+        const at = this.#clock();
+        if (phase === EventPhase.ended) {
+          await this.#freezeEvent(at);
+        } else {
+          for (const [, core] of await this.#allPlayers()) await core.setMockPhase(phase, at);
+          if (phase !== EventPhase.active) this.#multiplayer.closePending();
+          data.phase = phase;
+          delete data.closeout;
+          if (phase === EventPhase.active) {
+            data.eventStartedAt = stamp(at);
+            await this.#dispatchDueAgenda(at);
+          } else {
+            delete data.eventStartedAt;
+          }
+        }
         this.#store.changed();
         break;
       }
-      case 'agenda': {
-        const slot = stringField(a, 'slot', 120);
-        if (data.phase !== EventPhase.active) throw new GameStateError(new GameMessage('eventInactive'));
-        for (const [, core] of await this.#allPlayers()) if (core.checkedIn) await core.simulateAgenda(slot);
-        break;
-      }
-      case 'remotePacks': {
-        const id = stringField(a, 'deliveryId', 120);
-        const amount = integerField(a, 'amount', 1, 10000);
-        const reason = stringField(a, 'reason', 1000);
-        const targets = stringField(a, 'playerId', 40) === 'all' ? await this.#allPlayers() : [await this.#target(a)];
-        for (const [, core] of targets) await core.simulateRemotePacks(id, amount, reason);
+      case 'eventControls': {
+        const controls = { battlesOpen: booleanField(a, 'battlesOpen'), shopOpen: booleanField(a, 'shopOpen') };
+        const current = this.#store.eventControls;
+        if (current.battlesOpen === controls.battlesOpen && current.shopOpen === controls.shopOpen) return false;
+        data.eventControls = controls;
+        if (!controls.battlesOpen) this.#multiplayer.closePending({ friends: false });
+        this.#store.changed();
         break;
       }
       case 'photo': {
         const [, core] = await this.#target(a);
         await core.simulatePhotoReward();
+        break;
+      }
+      case 'booth': {
+        const id = stringField(a, 'boothId', 46);
+        const name = stringField(a, 'name', 120).trim();
+        const url = a.url;
+        if (!/^booth-[a-zA-Z0-9-]{1,40}$/.test(id)) throw new GameArgumentError(new GameMessage('invalidArgument'));
+        if (typeof url !== 'string' || url.length > 2048 || !validBoothUrl(url)) {
+          throw new GameArgumentError(new GameMessage('invalidBoothUrl'));
+        }
+        const booth: BoothConfig = { id, name, url, hasTask: booleanField(a, 'hasTask') };
+        data.booths = { ...data.booths, [id]: booth };
+        this.#store.changed();
+        for (const core of this.#players.values()) core.useBoothConfigs(data.booths);
         break;
       }
       case 'boothComplete': {
@@ -496,25 +952,48 @@ export class GameApi {
           throw new GameArgumentError(new GameMessage('invalidAccountRole'));
         }
         const boothId = optionalString(a, 'boothId', 80);
-        const [, core] = await this.#target(a);
+        const [id, core] = await this.#target(a);
+        if (core.role !== role) {
+          const account = this.#store.sessionMap('accounts')[id];
+          this.#store.editSessionMap('accounts')[id] = { ...account, canBindStations: false };
+        }
         await core.configureRole(role, { boothId });
         break;
       }
+      case 'setStationBinder': {
+        const [id, core] = await this.#target(a);
+        const enabled = booleanField(a, 'enabled');
+        if (enabled && core.role !== AccountRole.staff) throw new GameStateError(new GameMessage('staffRequired'));
+        const account = this.#store.sessionMap('accounts')[id];
+        if (account.canBindStations === enabled) return false;
+        this.#store.editSessionMap('accounts')[id] = { ...account, canBindStations: enabled };
+        break;
+      }
       case 'bindCheckpointTag':
+      case 'bindBoothTag':
       case 'bindStationTag': {
         let target: string;
         if (action === 'bindCheckpointTag') {
-          target = `checkpoint-${integerField(a, 'checkpointNumber', 1, 42)}`;
+          const number = integerField(a, 'checkpointNumber', 1, 9999);
+          if (!(await this.#player('demo')).checkpoints.some(point => point.number === number)) {
+            throw new ApiError(404, 'checkpoint_not_found', 'checkpointNotFound');
+          }
+          target = `checkpoint-${number}`;
+        } else if (action === 'bindBoothTag') {
+          target = stringField(a, 'boothId', 46);
+          if (data.booths == null || !Object.hasOwn(data.booths, target)) {
+            throw new GameArgumentError(new GameMessage('boothNotFound'));
+          }
+          if (!validBoothUrl(data.booths[target].url)) throw new GameStateError(new GameMessage('invalidBoothUrl'));
         } else {
           target = stringField(a, 'stationId', 48);
-          const demo = await this.#player('demo');
-          if (!demo.stations.some(station => station.id === target)) {
+          if (!Object.hasOwn(data.stations, target)) {
             throw new GameArgumentError(new GameMessage('stationNotFound'));
           }
         }
         const uid = tagUidField(a);
-        if (uid === GameEngine.selfUid || demoBadgeUids.has(uid) || nonBadgeUids.has(uid) ||
-            data.bindingConflicts.includes(uid) || Object.hasOwn(data.bindings, uid) ||
+        this.#requireActiveTag(uid);
+        if (data.bindingConflicts.includes(uid) || Object.hasOwn(data.bindings, uid) ||
             Object.values(data.players).some(player => player.badge === uid)) {
           throw new GameStateError(new GameMessage('uidReserved'));
         }
@@ -526,9 +1005,48 @@ export class GameApi {
           id: stringField(a, 'stationId', 48), name: stringField(a, 'name', 120),
           packs: integerField(a, 'packs', 1, 100), limit: integerField(a, 'limit', 1, 100),
           remaining: integerField(a, 'remaining', 0, 100000), open: booleanField(a, 'open'),
+          opensAt: stationTime(a, 'opensAt'), closesAt: stationTime(a, 'closesAt'),
         });
-        for (const [, core] of await this.#allPlayers()) await core.configureStation(station);
+        GameEngine.validateStation(station);
+        const expected = a.expectedRemaining === null ? null : integerField(a, 'expectedRemaining', 0, 100000);
+        if ((data.stations[station.id]?.remaining ?? null) !== expected) {
+          throw new ApiError(409, 'station_stock_changed', 'stationStockChanged');
+        }
         data.stations[station.id] = stationToWire(station);
+        this.#store.changed();
+        break;
+      }
+      case 'removeStation': {
+        const id = stringField(a, 'stationId', 48);
+        if (!Object.hasOwn(data.stations, id)) {
+          throw new ApiError(404, 'station_not_found', 'stationNotFound');
+        }
+        for (const [uid, target] of Object.entries(data.bindings)) {
+          if (target === id) await this.#forgetTagBinding(uid);
+        }
+        delete data.stations[id];
+        this.#store.changed();
+        break;
+      }
+      case 'addCheckpoint':
+      case 'removeCheckpoint': {
+        const number = integerField(a, 'checkpointNumber', 1, 9999);
+        const exists = (await this.#player('demo')).checkpoints.some(point => point.number === number);
+        const adding = action === 'addCheckpoint';
+        if (adding && exists) throw new ApiError(409, 'checkpoint_exists', 'checkpointExists');
+        if (!adding && !exists) throw new ApiError(404, 'checkpoint_not_found', 'checkpointNotFound');
+        const area = adding ? stringField(a, 'area', 80).trim() : null;
+        if (area === null) {
+          const target = `checkpoint-${number}`;
+          for (const [uid, binding] of Object.entries(data.bindings)) {
+            if (binding === target) await this.#forgetTagBinding(uid);
+          }
+        }
+        for (const [, core] of await this.#allPlayers()) {
+          if (area === null) await core.removeCheckpoint(number);
+          else await core.configureCheckpoint(number, area);
+        }
+        data.checkpointConfigs = { ...data.checkpointConfigs, [number]: area };
         this.#store.changed();
         break;
       }
@@ -539,8 +1057,10 @@ export class GameApi {
         }
         const parameters: Record<string, number> = {};
         for (const key of keys) {
-          parameters[key] = integerField(a, key, Object.hasOwn(zeroAllowed, key) ? 0 : 1, key === 'agendaPacks' ? 3 : 3600);
+          const [min, max] = GameEngine.parameterBounds(key);
+          parameters[key] = integerField(a, key, min, max);
         }
+        GameEngine.validateParameters(data.parameters, parameters);
         for (const [, core] of await this.#allPlayers()) await core.configureParameters(parameters);
         Object.assign(data.parameters, parameters);
         this.#store.changed();
@@ -551,10 +1071,31 @@ export class GameApi {
     }
   }
 
+  async #freezeEvent(at: Date) {
+    await this.#dispatchDueAgenda(at);
+    this.#grants.skipUnsent();
+    await this.#multiplayer.finishAt(at);
+    const all = await this.#allPlayers();
+    for (const [, core] of all) {
+      if (core.phase === EventPhase.ended) await core.freezeMissions();
+      else await core.setMockPhase(EventPhase.ended, at);
+    }
+    const data = this.#store.data;
+    data.phase = EventPhase.ended;
+    const accounts = this.#store.sessionMap('accounts');
+    const players = all.filter(([id]) => Object.hasOwn(accounts, id));
+    const { metrics, stations, booths, checkpoints, heat, insights } =
+      adminSnapshot(this.#store, players, await this.#player('demo'), () => at, { fresh: true });
+    data.closeout = buildCloseout(at, players, data.players, id => this.#sessions.isActive(id),
+      { metrics, stations, booths, checkpoints, heat, insights });
+    this.#store.changed();
+  }
+
   async #adminState() {
-    const players = await this.#allPlayers();
-    for (const [, core] of players) await core.tick();
+    const accounts = this.#store.sessionMap('accounts');
+    const players = (await this.#allPlayers()).filter(([id]) => Object.hasOwn(accounts, id));
+    for (const [id] of players) if (accounts[id].status === 'active') await this.#multiplayer.advance(id);
     const demo = await this.#player('demo');
-    return adminSnapshot(this.#store, players, demo, this.#clock);
+    return { ...adminSnapshot(this.#store, players, demo, this.#clock), closeout: this.#store.data.closeout?.report ?? null };
   }
 }

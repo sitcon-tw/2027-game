@@ -8,8 +8,9 @@ import { BodyError, createServer, isJsonContentType, jsonType, readBody } from '
 
 const bodyLimit = 128 * 1024;
 const methods = new Set(['GET', 'POST', 'OPTIONS']);
-const playerRoute = /^\/api\/players\/[a-zA-Z0-9_-]{1,40}\/(state|actions|transfer-code)$/;
-const sessionRoutes = new Set(['/api/session/enroll', '/api/session/transfer']);
+const playerRoute = /^\/api\/players\/[a-zA-Z0-9_-]{1,40}\/(state|actions)$/;
+const loginPath = '/api/session/login';
+const sessionRoutes = new Set([loginPath, '/api/session/logout']);
 const text = new TextDecoder('utf-8', { fatal: true });
 const failures = {
   network_denied: [403, 'apiNetworkDenied'],
@@ -22,6 +23,7 @@ const failures = {
   body_too_large: [413, 'apiBodyTooLarge'],
   invalid_json: [400, 'apiInvalidJson'],
   invalid_body: [400, 'apiInvalidBody'],
+  invalid_login: [401, 'invalidLogin'],
   device_session_required: [401, 'deviceSessionRequired'],
   request_timeout: [408, 'apiRequestTimeout'],
   closing: [503, 'apiClosing'],
@@ -71,6 +73,8 @@ export function createPublicServer(config: PublicConfig, { workerPort, agent, av
     `http://localhost:${config.dashboardPort}`, `http://${loopback}:${config.dashboardPort}`,
   ]);
   if (config.dashboardOrigin) origins.add(config.dashboardOrigin);
+  const publicAuthority = config.apiPublicOrigin && new URL(config.apiPublicOrigin).host;
+  if (config.apiPublicOrigin) origins.add(config.apiPublicOrigin);
   function check(raw: IncomingMessage): Failure | undefined {
     if (!isAllowedPeer(raw.socket.remoteAddress, config.dashboardOrigin !== undefined)) {
       return 'network_denied';
@@ -78,7 +82,9 @@ export function createPublicServer(config: PublicConfig, { workerPort, agent, av
     // Node's normal headers discard duplicate Host fields; examine all wire values.
     const { host, origin } = raw.headersDistinct;
     const authority = host?.length === 1 && /^([^:]+)(?::([0-9]+))?$/.exec(host[0]);
-    if (!authority || !hosts.has(authority[1]) || Number(authority[2] ?? 80) !== raw.socket.localPort) {
+    const internalHost = authority && hosts.has(authority[1]) &&
+      Number(authority[2] ?? 80) === raw.socket.localPort;
+    if (!internalHost && (!publicAuthority || host?.length !== 1 || host[0] !== publicAuthority)) {
       return 'host_denied';
     }
     if (origin && (origin.length !== 1 || !origins.has(origin[0]))) return 'origin_denied';
@@ -97,7 +103,9 @@ export function createPublicServer(config: PublicConfig, { workerPort, agent, av
     const rejected = check(raw);
     if (rejected) return fail(reply, rejected);
     const headers = raw.headersDistinct;
-    if ((headers.authorization?.length ?? 0) > 1) return fail(reply, 'device_session_required');
+    if ((headers.authorization?.length ?? 0) > 1) {
+      return fail(reply, requestPath(request.originalUrl) === loginPath ? 'invalid_login' : 'device_session_required');
+    }
     if (headers.origin) {
       reply.header('access-control-allow-origin', headers.origin[0]).header('vary', 'Origin');
     }
@@ -131,7 +139,7 @@ export function createPublicServer(config: PublicConfig, { workerPort, agent, av
     const player = playerRoute.exec(path);
     const session = sessionRoutes.has(path);
     const playerRequest = method === 'GET' ? player?.[1] === 'state'
-      : player?.[1] === 'actions' || player?.[1] === 'transfer-code' || session;
+      : player?.[1] === 'actions' || session;
     const forward = playerRequest || (method === 'GET'
       ? path === '/api/health' || path === '/api/admin/state' : path === '/api/admin/actions');
     if (forward && path.startsWith('/api/admin/') && expectedAdmin) {

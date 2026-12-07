@@ -34,6 +34,7 @@ export interface PublicConfig {
   port: number;
   dashboardPort: number;
   dashboardOrigin?: string;
+  apiPublicOrigin?: string;
 }
 
 export function publicConfig(env: NodeJS.ProcessEnv): PublicConfig {
@@ -43,15 +44,20 @@ export function publicConfig(env: NodeJS.ProcessEnv): PublicConfig {
   }
   const dashboardPort = portNumber(env.DASHBOARD_PORT ?? '4173', 'DASHBOARD_PORT');
   const dashboardOrigin = env.DASHBOARD_ORIGIN || undefined;
-  if (dashboardOrigin) {
-    const origin = URL.parse(dashboardOrigin);
+  const apiPublicOrigin = env.API_PUBLIC_ORIGIN || undefined;
+  for (const [key, value] of [['DASHBOARD_ORIGIN', dashboardOrigin], ['API_PUBLIC_ORIGIN', apiPublicOrigin]] as const) {
+    if (!value) continue;
+    const origin = URL.parse(value);
     if (!origin || origin.protocol !== 'https:' ||
-        origin.origin !== dashboardOrigin || origin.hostname.includes('*') ||
+        origin.origin !== value || origin.hostname.includes('*') ||
         origin.port === '0') {
-      throw new ConfigError('DASHBOARD_ORIGIN must be a canonical HTTPS origin without userinfo, path, query or fragment');
+      throw new ConfigError(`${key} must be a canonical HTTPS origin without userinfo, path, query or fragment`);
     }
   }
-  return { port, dashboardPort, dashboardOrigin };
+  if (apiPublicOrigin && !dashboardOrigin) {
+    throw new ConfigError('API_PUBLIC_ORIGIN requires an authenticated DASHBOARD_ORIGIN deployment');
+  }
+  return { port, dashboardPort, dashboardOrigin, apiPublicOrigin };
 }
 
 export async function postgresConfig(env: NodeJS.ProcessEnv) {

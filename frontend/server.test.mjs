@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { once } from 'node:events';
 import { allowsPeer, createDashboardRenderer, createDashboardServer, isPrivateAddress, portNumber } from './server.mjs';
+import { dashboardRequest } from './app/api.js';
 import { describeApiError } from './app/api_error.js';
+import { confirmationFor } from './app/game.js';
 import { routes } from './app/routes.js';
 
 let nextApp;
@@ -57,6 +59,46 @@ test('port parsing rejects invalid and non-loopback-target port syntax', () => {
   }
 });
 
+test('mounted admin authenticates, scopes browser API paths, and forwards CSRF-checked writes', async (context) => {
+  const received = [];
+  const backend = http.createServer(async (req, res) => {
+    for await (const _chunk of req) { /* drain the request */ }
+    received.push([req.url, req.headers.origin, req.headers.authorization]);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{}');
+  });
+  const backendPort = await listen(backend);
+  context.after(() => shutdown(backend));
+  const credential = Buffer.from('organizer:fixture').toString('base64');
+  const server = createDashboardServer({
+    basePath: '/admin', backendUrl: `http://127.0.0.1:${backendPort}`, adminCredential: credential,
+    render: (request, response) => response.end(request.url),
+  });
+  const port = await listen(server);
+  context.after(() => shutdown(server));
+  const origin = `http://127.0.0.1:${port}`;
+  const auth = { authorization: `Basic ${credential}` };
+  const root = await rawRequest(origin, '/admin');
+  assert.equal(root.status, 308);
+  assert.equal(root.headers.location, '/admin/');
+  assert.equal(root.headers['www-authenticate'], undefined);
+  assert.equal((await rawRequest(origin, '/admin?ignored=1')).headers.location, '/admin/');
+  assert.equal((await rawRequest(origin, '/admin/')).status, 401);
+  assert.equal((await rawRequest(origin, '/admin/', auth)).body, '/admin/');
+  assert.equal((await rawRequest(origin, '/api/admin/state', auth)).status, 404);
+  assert.equal((await rawRequest(origin, '/adminx/api/admin/state', auth)).status, 404);
+  assert.equal((await rawRequest(origin, '/admin/api/players/example/state', auth)).status, 404);
+  assert.equal((await rawRequest(origin, '/admin/%61pi/admin/state', auth)).status, 404);
+  const csrf = await rawRequest(origin, '/admin/api/csrf', auth);
+  assert.equal(csrf.status, 200);
+  const headers = { ...auth, origin, cookie: csrf.headers['set-cookie'][0].split(';')[0],
+    'x-csrf-token': JSON.parse(csrf.body).data.token, 'content-type': 'application/json' };
+  assert.equal((await rawRequest(origin, '/admin/api/admin/actions', { ...headers, origin: 'https://other.invalid' }, 'POST', '{}')).status, 403);
+  assert.equal((await rawRequest(origin, '/admin/api/admin/actions', { ...headers, 'x-csrf-token': 'invalid' }, 'POST', '{}')).status, 403);
+  assert.equal((await rawRequest(origin, '/admin/api/admin/actions', headers, 'POST', '{}')).status, 200);
+  assert.deepEqual(received, [['/api/admin/actions', origin, auth.authorization]]);
+});
+
 test('gateway proxies only fixed admin API paths without credentials', async (context) => {
   const received = [];
   const backend = http.createServer(async (request, response) => {
@@ -96,7 +138,7 @@ test('gateway proxies only fixed admin API paths without credentials', async (co
   assert.equal(received.length, 1);
 });
 
-test('Next renders six distinct dashboard pages with fresh matching strict CSP nonces', async (context) => {
+test('Next renders seven distinct dashboard pages with fresh matching strict CSP nonces', async (context) => {
   const frontend = createDashboardServer({ render: renderWithNext });
   const port = await listen(frontend);
   context.after(() => shutdown(frontend));
@@ -121,6 +163,11 @@ test('Next renders six distinct dashboard pages with fresh matching strict CSP n
     const scripts = html.match(/<script\b[^>]*>/g);
     assert.ok(scripts?.length > 1, 'Next scripts are part of the server-rendered document');
     for (const script of scripts) assert.ok(script.includes(`nonce="${nonce}"`), script);
+    if (path === '/players' || path === '/nfc-tags') {
+      const importLabel = path === '/players' ? '匯入玩家帳號' : '匯入 NFC 標籤';
+      assert.match(html, new RegExp(`<h2[^>]*>${importLabel}</h2>`));
+      assert.match(html, /<input(?=[^>]*name="csv")(?=[^>]*type="file")(?=[^>]*accept="\.csv,text\/csv")[^>]*>/i);
+    }
     if (path === '/') {
       const script = scripts.find((tag) => tag.includes('src="/_next/static/'))?.match(/src="([^"]+)"/)?.[1];
       const stylesheet = html.match(/<link\b(?=[^>]*rel="stylesheet")[^>]*href="([^"]+)"/)?.[1];
@@ -196,6 +243,42 @@ test('backend offline reports a real gateway error rather than fake health', asy
 test('structured game errors and gateway text remain readable', () => {
   assert.equal(describeApiError({ code: 'insufficientCoins', args: {} }), 'Insufficient coins');
   assert.equal(describeApiError('測試後端未連線'), '測試後端未連線');
+  assert.equal(describeApiError({ code: 'invalidImportRow', args: { row: 4 } }), '第 4 行的格式不正確或已保留，整批未匯入。');
+  assert.equal(describeApiError({ code: 'registryStatusChanged', args: {} }), '目前狀態已變更，請重新整理並確認後再試。');
+});
+
+test('player history accepts a focused receipt only for the requested account', async (context) => {
+  const playerId = 'p-0123456789abcdef0123456789abcdef';
+  const payload = { action: 'playerHistory', args: { playerId, before: 'opaque-cursor', limit: 100 } };
+  let playerHistory = { playerId, entries: [{ position: 10, at: '2026-12-07T09:00:00Z', kind: 'pack.open', coins: 0 }], nextCursor: null };
+  const seen = [];
+  context.mock.method(globalThis, 'fetch', async (path, options) => {
+    if (path === '/api/csrf') return Response.json({ data: { token: 'a'.repeat(43) } });
+    seen.push([path, options.headers['X-CSRF-Token'], JSON.parse(options.body)]);
+    return Response.json({ data: { playerHistory } });
+  });
+  assert.deepEqual(await dashboardRequest({ payload }), { playerHistory });
+  assert.deepEqual(seen, [['/api/admin/actions', 'a'.repeat(43), payload]]);
+
+  playerHistory = { ...playerHistory, playerId: 'p-fedcba9876543210fedcba9876543210' };
+  await assert.rejects(dashboardRequest({ payload }), /無法載入玩家歷程/);
+});
+
+test('registry confirmations distinguish keeping a binding from permanently releasing it', () => {
+  const playerId = 'p-test';
+  const uid = '04ABCDEF123456';
+  const state = {
+    players: [{ id: playerId, badgeUid: uid }],
+    nfcTags: [{ uid, binding: { kind: 'checkpoint', target: 'checkpoint-5' } }],
+  };
+  const disable = confirmationFor({
+    action: 'setUserStatus', args: { playerId, status: 'disabled', expectedStatus: 'active' },
+  }, state);
+  assert.match(disable.detail, /p-test.*目前狀態：啟用.*名牌 04ABCDEF123456.*登入工作階段將立即失效.*保留現有綁定/);
+  const remove = confirmationFor({
+    action: 'setNfcStatus', args: { uid, status: 'removed', expectedStatus: 'disabled' },
+  }, state);
+  assert.match(remove.detail, /04ABCDEF123456.*目前狀態：停用.*打卡小石 checkpoint-5.*解除現有綁定.*無法重新啟用/);
 });
 
 test('configuration accepts remote backend origins and rejects ambiguous deployment configuration', () => {

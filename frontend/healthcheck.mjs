@@ -1,8 +1,9 @@
 import { portNumber } from './server.mjs';
+import { adminBasePath } from './admin-base-path.mjs';
 
 try {
   const port = portNumber(process.env.PORT ?? 4173, 'PORT');
-  const response = await fetch(`http://127.0.0.1:${port}/api/health`, {
+  const response = await fetch(`http://127.0.0.1:${port}${adminBasePath}/api/health`, {
     redirect: 'error',
     signal: AbortSignal.timeout(3000),
   });

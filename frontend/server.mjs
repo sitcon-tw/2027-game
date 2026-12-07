@@ -5,6 +5,7 @@ import { isIP } from 'node:net';
 import { routes } from './app/routes.js';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
+import { adminBasePath } from './admin-base-path.mjs';
 
 const appRoot = fileURLToPath(new URL('.', import.meta.url));
 const pages = new Set(routes.map(({ path }) => path));
@@ -81,7 +82,7 @@ export async function createDashboardRenderer({ hostname = '127.0.0.1', port } =
   return app;
 }
 
-export function createDashboardServer({ backendUrl = 'http://127.0.0.1:8787', publicOrigin, adminCredential, render } = {}) {
+export function createDashboardServer({ backendUrl = 'http://127.0.0.1:8787', publicOrigin, adminCredential, render, basePath = adminBasePath } = {}) {
   const backend = configuredOrigin(backendUrl, 'BACKEND_URL', ['http:', 'https:']);
   const publicUrl = publicOrigin === undefined ? undefined : configuredOrigin(publicOrigin, 'PUBLIC_ORIGIN', ['https:']);
   const expectedAdmin = adminCredential && createHash('sha256').update(adminCredential).digest();
@@ -111,7 +112,26 @@ export function createDashboardServer({ backendUrl = 'http://127.0.0.1:8787', pu
     if (origin !== undefined && !origins.has(origin)) {
       return json(response, 403, 'invalid_origin', '拒絕未設定的前端來源。');
     }
-    const path = request.url;
+    const target = request.url;
+    if (basePath && target !== basePath && !target.startsWith(`${basePath}/`) &&
+        !target.startsWith(`${basePath}?`)) {
+      return json(response, 404, 'not_found', '找不到此前端路徑。');
+    }
+    // A Basic challenge at /admin (no final slash) gives browsers the entire
+    // origin as its protection scope. Canonicalize before issuing a challenge.
+    if (basePath && (target === basePath || target.startsWith(`${basePath}?`))) {
+      if (request.method !== 'GET' && request.method !== 'HEAD') {
+        response.setHeader('allow', 'GET, HEAD');
+        return json(response, 405, 'method_not_allowed', '前端資源僅支援 GET / HEAD。');
+      }
+      response.writeHead(308, { location: `${basePath}/` });
+      response.end();
+      return;
+    }
+    // Keep the original target for Next; map only the dashboard's own paths
+    // into its existing allowlist and the gateway's canonical API.
+    const suffix = target.slice(basePath.length);
+    const path = suffix === '' || suffix.startsWith('?') ? `/${suffix}` : suffix;
     if (expectedAdmin && !(request.method === 'GET' && path === '/api/health')) {
       const values = request.headersDistinct.authorization;
       const credential = values?.length === 1 ? /^Basic ([A-Za-z0-9+/]+=*)$/i.exec(values[0])?.[1] : undefined;
@@ -195,7 +215,11 @@ export function createDashboardServer({ backendUrl = 'http://127.0.0.1:8787', pu
       // Next must see the same freshly issued nonce as the browser. Forward only
       // the inputs needed for pages and RSC, not cookies or routing overrides.
       for (const name of Object.keys(request.headers)) {
-        if (!renderHeaders.has(name) && !(name === 'next-url' && pages.has(request.headers[name]))) delete request.headers[name];
+        const nextUrl = request.headers[name];
+        const nextPage = name === 'next-url' && typeof nextUrl === 'string' &&
+          (pages.has(nextUrl) || (basePath && nextUrl.startsWith(basePath) &&
+            pages.has(nextUrl.slice(basePath.length) || '/')));
+        if (!renderHeaders.has(name) && !nextPage) delete request.headers[name];
       }
       if (page) {
         const nonce = randomBytes(16).toString('base64');

@@ -9,6 +9,7 @@ import { isAllowedPeer, loopback, publicConfig } from './config.ts';
 import { createPublicServer } from './public.ts';
 import { createGamePersistence, createStateStore } from './state.ts';
 import { createGameWorker } from './game-api/worker.ts';
+import { GameEngine } from './game/engine.ts';
 
 const dashboard = 'https://dashboard.example.test';
 const type = 'application/json; charset=utf-8';
@@ -119,6 +120,20 @@ test('actual HTTP requests enforce Host multiplicity, Origin and preflight', asy
   assert.deepEqual(seen, []);
 });
 
+test('shared HTTPS API hostname is opt-in and does not broaden authority matching', async (t) => {
+  const shared = 'https://2027-game.sitcon.party';
+  const authority = new URL(shared).host;
+  assert.throws(() => publicConfig({ API_PUBLIC_ORIGIN: shared }), /requires an authenticated/);
+  assert.throws(() => publicConfig({ DASHBOARD_ORIGIN: dashboard, API_PUBLIC_ORIGIN: `${shared}/api` }), /API_PUBLIC_ORIGIN/);
+  const { port, seen } = await withGateway(t, { DASHBOARD_ORIGIN: dashboard, API_PUBLIC_ORIGIN: shared });
+  assert.equal((await send(port, { headers: { host: authority, origin: shared } })).status, 409);
+  assert.equal((await send(port, { headers: { host: `localhost:${port}`, origin: dashboard } })).status, 409);
+  assertError(await send(port, { headers: { host: `${authority}.invalid` } }), 403, 'host_denied', 'apiHostDenied');
+  assertError(await send(port, { headers: ['Host', authority, 'Host', authority] }), 403, 'host_denied', 'apiHostDenied');
+  assertError(await send(port, { headers: { host: authority, origin: `${shared}.invalid` } }), 403, 'origin_denied', 'apiOriginDenied');
+  assert.deepEqual(seen.map(request => request.url), ['/api/health', '/api/health']);
+});
+
 test('forwarding preserves body and worker status, but not user headers or private paths', async (t) => {
   const { port, seen, workerPort, markDown } = await withGateway(t, { DASHBOARD_ORIGIN: dashboard });
   const body = '{ "action": "測試", "args": { "id":9007199254740993, "marker": 1, "marker": 2 } }\n';
@@ -145,17 +160,16 @@ test('forwarding preserves body and worker status, but not user headers or priva
   assert.equal(seen.length, 1);
 });
 
-test('device authorization only reaches allowlisted worker routes and duplicates fail closed', async (t) => {
+test('player authorization only reaches allowlisted worker routes and duplicates fail closed', async (t) => {
   const { port, seen } = await withGateway(t);
   const token = `Bearer ${randomBytes(32).toString('base64url')}`;
   const headers = { authorization: token, 'content-type': type };
   const id = `p-${'a'.repeat(32)}`;
   const routes = [
-    ['POST', '/api/session/enroll', '{}'],
-    ['POST', '/api/session/transfer', JSON.stringify({ code: 'opaque-test-code' })],
+    ['POST', '/api/session/login', '{}'],
+    ['POST', '/api/session/logout', '{}'],
     ['GET', `/api/players/${id}/state`],
     ['POST', `/api/players/${id}/actions`, '{}'],
-    ['POST', `/api/players/${id}/transfer-code`, '{}'],
   ];
   for (const [method, path, body] of routes) {
     assert.equal((await send(port, { method, path, headers, body })).status, 409);
@@ -175,7 +189,12 @@ test('device authorization only reaches allowlisted worker routes and duplicates
   ] });
   assertError(duplicate, 401, 'device_session_required', 'deviceSessionRequired');
   assert.ok(!duplicate.body.includes(token));
-  assertError(await send(port, { path: '/api/session/enroll', headers }), 405, 'method_not_allowed', 'apiMethodNotAllowed');
+  const duplicateLogin = await send(port, { method: 'POST', path: '/api/session/login', body: '{}', headers: [
+    'Host', `${loopback}:${port}`, 'Authorization', token, 'authorization', token, 'Content-Type', type,
+  ] });
+  assertError(duplicateLogin, 401, 'invalid_login', 'invalidLogin');
+  assert.ok(!duplicateLogin.body.includes(token));
+  assertError(await send(port, { path: '/api/session/login', headers }), 405, 'method_not_allowed', 'apiMethodNotAllowed');
   assertError(await send(port, { method: 'POST', path: '/api/session/unknown', headers, body: '{}' }),
     404, 'not_found', 'apiNotFound');
   assert.equal(seen.length, routes.length + 3);
@@ -196,41 +215,118 @@ test('POST rejects encodings, charsets and oversize bodies before proxying', asy
   assert.deepEqual(seen, []);
 });
 
-test('worker preserves device sessions across a restart using the legacy document format', async (t) => {
-  let document = JSON.stringify({ version: 1, players: {}, audit: [], phase: 'before', parameters: {}, stations: {} });
+test('worker preserves only the latest live session across a restart and rejects old documents', async () => {
+  let document = JSON.stringify({ version: 2, players: {}, audit: [], phase: 'before',
+    parameters: {}, stations: {}, bindings: {}, bindingConflicts: [] });
   const persistence = {
     load: async () => document,
     save: async (next) => { document = next; },
     ensureAvailable() {},
   };
-  const authorization = `Bearer ${randomBytes(32).toString('base64url')}`;
-  const enroll = async () => {
-    const worker = createGameWorker({ persistence });
+  const authorization = `Bearer ${randomBytes(24).toString('base64url')}`;
+  const jwtKey = randomBytes(32);
+  const run = async (runRequests) => {
+    const worker = createGameWorker({ persistence, jwtKey });
     worker.listen(0, loopback);
     await once(worker, 'listening');
     try {
-      const health = await send(worker.address().port);
-      assert.equal(health.status, 200, health.body);
-      const result = await send(worker.address().port, {
-        method: 'POST', path: '/api/session/enroll',
-        headers: { authorization, 'content-type': type }, body: '{}',
-      });
-      assert.equal(result.status, 200, result.body);
-      return JSON.parse(result.body).data.playerId;
+      return await runRequests(worker.address().port);
     } finally {
       await new Promise((resolve, reject) => worker.close((error) => error ? reject(error) : resolve()));
       await worker.drain();
     }
   };
-  const first = await enroll();
-  assert.match(first, /^p-[a-f0-9]{32}$/);
-  assert.equal(await enroll(), first);
-  assert.ok(JSON.parse(document).deviceSessions[first]);
-  assert.ok(!document.includes(authorization.slice(7)));
+  const { playerId, accessToken, oldToken } = await run(async port => {
+    assert.equal((await send(port)).status, 200);
+    const imported = await send(port, {
+      method: 'POST', path: '/api/admin/actions', headers: { 'content-type': type },
+      body: JSON.stringify({ action: 'importUsers', args: { list: authorization.slice(7) } }),
+    });
+    assert.equal(imported.status, 200);
+    const login = async () => {
+      const result = await send(port, { method: 'POST', path: '/api/session/login',
+        headers: { authorization, 'content-type': type }, body: '{}' });
+      assert.equal(result.status, 200);
+      return JSON.parse(result.body).data;
+    };
+    const first = await login();
+    const latest = await login();
+    assert.match(latest.playerId, /^p-[a-f0-9]{32}$/);
+    assert.equal(latest.playerId, first.playerId);
+    return { ...latest, oldToken: first.accessToken };
+  });
+  await run(async port => {
+    const requestState = token => send(port, { path: `/api/players/${playerId}/state`,
+      headers: { authorization: `Bearer ${token}` } });
+    assert.equal((await requestState(accessToken)).status, 200);
+    assertError(await requestState(oldToken), 401, 'device_session_required', 'deviceSessionRequired');
+  });
+  assert.ok([authorization.slice(7), accessToken, oldToken].every(secret => !document.includes(secret)));
+  document = '{"version":1,"players":{}}';
+  await run(async port => {
+    assert.equal((await send(port)).status, 500);
+    assert.equal((await send(port, { method: 'POST', path: '/api/session/login',
+      headers: { authorization, 'content-type': type }, body: '{}' })).status, 500);
+  });
+  assert.equal(JSON.parse(document).version, 1);
+});
+
+test('public gateway requires the recipient session for real badge consent and rejects fixture peers', async t => {
+  let document = JSON.stringify({ version: 2, players: {}, audit: [], phase: 'active',
+    parameters: {}, stations: {}, bindings: {}, bindingConflicts: [] });
+  const worker = createGameWorker({
+    jwtKey: randomBytes(32),
+    remoteStationFixtures: true,
+    persistence: {
+      load: async () => document,
+      save: async next => { document = next; },
+      ensureAvailable() {},
+    },
+  });
+  worker.listen(0, loopback);
+  await once(worker, 'listening');
+  const agent = new Agent({ keepAlive: true });
+  const api = createPublicServer(publicConfig({}), { workerPort: worker.address().port, agent, available: () => true });
+  await api.listen({ port: 0, host: loopback });
+  t.after(async () => {
+    await api.close();
+    agent.destroy();
+    await new Promise(resolve => worker.close(resolve));
+    await worker.drain();
+  });
+  const port = api.server.address().port;
+  const post = (path, body, token) => send(port, { method: 'POST', path, body: JSON.stringify(body),
+    headers: { 'content-type': type, ...(token ? { authorization: `Bearer ${token}` } : {}) } });
+  const data = reply => {
+    assert.equal(reply.status, 200, reply.body);
+    return JSON.parse(reply.body).data;
+  };
+  const admin = (action, args) => post('/api/admin/actions', { action, args });
+  const act = (player, action, args, token = player.accessToken) => post(`/api/players/${player.playerId}/actions`, { action, args }, token);
+  const uids = ['04A70200000001', '04A70200000002'];
+  const credentials = uids.map(() => randomBytes(24).toString('base64url'));
+  data(await admin('importUsers', { list: credentials.join('\n') }));
+  data(await admin('importNfcTags', { list: uids.join('\n') }));
+  const [a, b] = await Promise.all(credentials.map(async (token, i) => {
+    const player = data(await post('/api/session/login', {}, token));
+    data(await act(player, 'bindBadge', { uid: uids[i] }));
+    data(await act(player, 'saveProfile', { tags: ['AI', 'Vim派', '夜貓族'], contact: '' }));
+    return player;
+  }));
+  const fixtureId = GameEngine.playerUid(1);
+  assertError(await act(a, 'scan', { uid: fixtureId, scanId: 'fixture' }), 409, 'game_rule', 'tagNotRegistered');
+  for (const action of ['requestFriend', 'inviteBattle']) {
+    assertError(await act(a, action, { playerId: fixtureId }), 422, 'invalid_argument', 'playerNotFound');
+  }
+  data(await act(a, 'scan', { uid: uids[1], scanId: 'invite' }));
+  const invite = data(await act(a, 'inviteBattle', { playerId: b.playerId })).state.battle;
+  const returnScan = { uid: uids[0], scanId: 'return' };
+  assertError(await act(b, 'scan', returnScan, a.accessToken), 401, 'device_session_required', 'deviceSessionRequired');
+  assert.equal(data(await act(b, 'scan', returnScan)).result.battle.joinedBattleId, invite.id);
 });
 
 test('a stale PostgreSQL revision blocks writes and latches the persistence adapter', async () => {
-  const legacy = '{"version":1,"players":{}}';
+  const documentV2 = '{"version":2,"players":{}}';
   let revision = 3n;
   let writes = 0;
   const prisma = {
@@ -240,15 +336,14 @@ test('a stale PostgreSQL revision blocks writes and latches the persistence adap
         if (expected !== revision) return [];
         return [{ revision: ++revision }];
       }
-      return [{ revision, document: legacy }];
+      return [{ revision, document: documentV2 }];
     },
   };
   const persistence = createGamePersistence(createStateStore(prisma));
-  assert.equal(await persistence.load(), legacy);
-  await persistence.save(legacy);
+  assert.equal(await persistence.load(), documentV2);
+  await persistence.save(documentV2);
   ++revision;
-  await assert.rejects(persistence.save(legacy), /unavailable/);
-  await assert.rejects(persistence.save(legacy), /unavailable/);
+  await assert.rejects(persistence.save(documentV2), /unavailable/);
   assert.throws(() => persistence.ensureAvailable(), /unavailable/);
   assert.equal(writes, 2);
 });

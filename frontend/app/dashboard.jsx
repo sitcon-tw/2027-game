@@ -4,7 +4,7 @@ import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { createContext, use, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { backendUnavailable, dashboardRequest, unconfirmedAction } from './api.js';
-import { confirmationFor } from './game.js';
+import { confirmationFor, number } from './game.js';
 import { routes } from './routes.js';
 import { Icon } from './ui.jsx';
 
@@ -150,8 +150,9 @@ export function Dashboard({ children }) {
     };
   }, []);
 
-  async function send(payload, title) {
+  async function send(payload, title, onResult) {
     const activity = controls.current;
+    const readingHistory = payload.action === 'playerHistory';
     if (!activity.online || activity.sending) return;
     activity.read?.abort();
     activity.read = null;
@@ -165,28 +166,44 @@ export function Dashboard({ children }) {
     try {
       const next = await dashboardRequest({ payload, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]) });
       if (controller.signal.aborted) return;
-      setOnline(next);
-      setNotice(`${title}：已套用。`);
+      if (readingHistory) {
+        onResult?.(next);
+        return;
+      }
+      const { rosterImport, ...snapshot } = next;
+      setOnline(snapshot);
+      const { importResult, remotePreview, remoteDelivery } = next;
+      if (rosterImport) {
+        setNotice(`${title}：已比對 ${number(rosterImport.matched)} 人，新加上標籤 ${number(rosterImport.added)} 人，未比對 ${number(rosterImport.unmatched)} 筆。`);
+      } else if (remotePreview) {
+        setNotice(`${title}：${number(remotePreview.recipients)} 人，共 ${number(remotePreview.totalPacks)} 包。尚未發送。`);
+      } else if (remoteDelivery) {
+        setNotice(`${title}：${remoteDelivery.deliveryId} 已投遞 ${number(remoteDelivery.recipients)} 人，共 ${number(remoteDelivery.totalPacks)} 包。`);
+      } else {
+        setNotice(importResult ? `${title}：新增 ${importResult.count} 筆，略過 ${importResult.skipped} 筆重複資料。` : `${title}：已套用。`);
+      }
+      onResult?.(next);
     } catch (failure) {
       if (controller.signal.aborted) return;
       activity.actionFailed = true;
-      if (failure.message === backendUnavailable || failure.message === unconfirmedAction) setOffline();
+      if (!readingHistory && (failure.message === backendUnavailable || failure.message === unconfirmedAction)) setOffline();
       setError(failure.message);
+      onResult?.(null);
     } finally {
       activity.sending = null;
       if (!controller.signal.aborted) setBusy(null);
     }
   }
 
-  function submit(payload, formTitle) {
+  function submit(payload, formTitle, { onResult, confirmation: review } = {}) {
     const activity = controls.current;
     if (!activity.online || activity.sending || activity.pending) return;
-    const detail = confirmationFor(payload, state);
+    const detail = review ?? confirmationFor(payload, state);
     if (!detail) {
-      void send(payload, formTitle);
+      void send(payload, formTitle, onResult);
       return;
     }
-    activity.pending = { payload, formTitle };
+    activity.pending = { payload, formTitle, onResult };
     setConfirmation(detail);
   }
 
@@ -195,7 +212,7 @@ export function Dashboard({ children }) {
     const pending = activity.pending;
     activity.pending = null;
     setConfirmation(null);
-    if (confirmed && pending) void send(pending.payload, pending.formTitle);
+    if (confirmed && pending) void send(pending.payload, pending.formTitle, pending.onResult);
   }
 
   return (
