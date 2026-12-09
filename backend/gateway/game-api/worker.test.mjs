@@ -889,6 +889,13 @@ test('attendee receipts use current authorization but keep the original private-
   assert.equal(readOnly.kind, 'staffPlayer');
   assert.equal(readOnly.player.id, b.id);
   assert.equal(readOnly.player.contact, '');
+  const own = api.success(await scan(a, badgeA, 'staff-own', 'staff')).result;
+  assert.equal(own.kind, 'staffPlayer');
+  assert.equal(own.uid, badgeA);
+  assert.equal(own.player.id, a.id);
+  assert.equal(own.player.contact, '');
+  assert.equal(own.battle, null);
+  assert.deepEqual(api.success(await scan(a, badgeA, 'staff-own', 'staff')).result, own);
   api.success(await role(staff, 'user'));
   expectError(await scan(staff, badgeB, 'first', 'staff'), 403, 'role_forbidden', 'operatorPermission');
   api.success(await api.admin('unbindBadge', { uid: badgeB, playerId: b.id }));
@@ -948,6 +955,10 @@ test('configured booths bind registered tags and record task or visit without du
   const updated = api.success(await define({ ...task, url: 'https://example.com/updated' }));
   assert.deepEqual(updated.booths.filter(booth => booth.visits > 0).map(({ id, visits, completions }) => [id, visits, completions]),
     [[task.boothId, 1, 1], [visit.boothId, 1, 0]]);
+  const merchantBadge = '04A70000000004';
+  await api.registerTags(merchantBadge);
+  api.success(await api.action(merchant, 'bindBadge', { uid: merchantBadge }));
+  expectError(await scan(merchant, merchantBadge, 'booth-own', 'booth'), 409, 'game_rule', 'operatorSelfScan');
   expectError(await scan(player, taskTag, 'visit'), 409, 'game_rule', 'scanBindingChanged');
   assert.equal(api.success(await scan(player, taskTag, 'new-url')).result.booth.url, 'https://example.com/updated');
   const restored = await fixture(t, { savedDocument: api.document, jwtKey: api.jwtKey });

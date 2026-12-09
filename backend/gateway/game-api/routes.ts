@@ -687,7 +687,6 @@ export class GameApi {
       return prior;
     }
     await this.#multiplayer.advance(actorId, scannedAt);
-    if (targetId === actorId && !playerScan) throw new GameStateError(new GameMessage('operatorSelfScan'));
     if (targetId == null || targetId === actorId) {
       const result = await actor.scan(normalized, scanId, { mode, binding, at: scannedAt });
       const claim = result.station;

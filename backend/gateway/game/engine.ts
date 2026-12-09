@@ -765,6 +765,10 @@ export class GameEngine implements GameService {
   }
 
   #scanOperator(uid: string, mode: ScannerMode, scannedAt: Date) {
+    if (mode === ScannerMode.staff && uid === this.badgeUid) {
+      const player = new PlayerCard({ ...this.me, contact: '' });
+      return new ScanResult('staffPlayer', new GameMessage('staffIdentity'), { uid, player, targetPlayerId: player.id, scannedAt });
+    }
     if (uid === this.badgeUid || (uid === selfUid && this.badgeUid == null)) throw new GameStateError(new GameMessage('operatorSelfScan'));
     const fixture = this.#currentAttendee ? undefined : attendeeByUid.get(uid);
     if (fixture != null) {
