@@ -40,14 +40,36 @@ function pathFrom(target: string): string {
   });
 }
 
+// Unicode mode matches a surrogate only when it is not part of a pair.
+const invalidJsonString = /[\0\p{Surrogate}]/u;
+
+function hasValidJsonStrings(root: JsonObject): boolean {
+  const pending = [root];
+  while (pending.length) {
+    const object = pending.pop()!;
+    for (const key in object) {
+      if (!Object.hasOwn(object, key)) continue;
+      if (invalidJsonString.test(key)) return false;
+      const value = object[key];
+      if (typeof value === 'string') {
+        if (invalidJsonString.test(value)) return false;
+      } else if (value !== null && typeof value === 'object') {
+        pending.push(value as JsonObject);
+      }
+    }
+  }
+  return true;
+}
+
 async function jsonBody(request: IncomingMessage): Promise<JsonObject> {
   const headers = request.headersDistinct;
   if (headers['content-type']?.length !== 1 ||
       !isJsonContentType(headers['content-type'][0]) || headers['content-encoding']) throw jsonRequired;
   const bytes: Buffer = await readBody(request, bodyLimit);
+  let document: string;
   let value: unknown;
   try {
-    const document = text.decode(bytes);
+    document = text.decode(bytes);
     // Dart distinguishes integer tokens from doubles, even when both have
     // the same value. Box only double literals so integer fields reject them.
     value = /[0-9][.eE]/.test(document)
@@ -58,6 +80,9 @@ async function jsonBody(request: IncomingMessage): Promise<JsonObject> {
     throw invalidJson;
   }
   if (!isJsonObject(value)) throw invalidBody;
+  // In valid UTF-8 JSON, only Unicode escapes can introduce lone surrogates
+  // or NUL. PostgreSQL JSON operators cannot decode those in stored strings.
+  if (document.includes('\\u') && !hasValidJsonStrings(value)) throw invalidJson;
   return value;
 }
 

@@ -89,6 +89,27 @@ async function fixture(t, {
   };
 }
 
+test('request JSON rejects invalid Unicode without changing state and accepts valid Unicode', async t => {
+  const api = await fixture(t);
+  const player = await api.createPlayer();
+  const before = api.document;
+  for (const post of [
+    { note: ['\ud800'] },
+    { note: [{ '\udfff': 1.5 }] },
+    { note: 'a\0b' },
+  ]) {
+    expectError(await api.request('/api/session/login', { post }), 400, 'invalid_json', 'apiInvalidJson');
+  }
+  assert.equal(api.document, before);
+  api.success(await api.request('/api/health'));
+
+  const contact = '聯絡 🪐 \\uD800';
+  const profile = JSON.stringify({ action: 'saveProfile', args: { tags: profileTags, contact } })
+    .replace('🪐', '\\ud83e\\ude90');
+  api.success(await api.request(`/api/players/${player.id}/actions`, { token: player.token, post: profile }));
+  assert.equal(JSON.parse(api.document).players[player.id].contact, contact);
+});
+
 async function checkedInPlayers(api, count) {
   api.success(await api.admin('phase', { phase: 'active' }));
   const players = await Promise.all(Array.from({ length: count }, () => api.createPlayer()));
